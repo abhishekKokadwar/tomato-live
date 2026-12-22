@@ -193,11 +193,38 @@ Coverage includes:
 - Haversine ETA math, 2-order single-ping fan-out, live SSE `snapshot -> location -> DELIVERED` stream close
 - Grounded AI support tool traces, cross-customer `403`, `OFFER_TIMED_OUT`, `RIDER_SIGNAL_LOST`, LLM hallucination fallback, and admin `/api/support/ops/delays`
 
+### Running the load simulator (G2)
+
+```powershell
+# With API running with ENABLE_EVAL_HOOKS=true and PAYMENT_WEBHOOK_SECRET set:
+uv run python scripts/simulate.py --riders 100 --orders 300 --spread-seconds 20 --timeout-seconds 120 --webhook-secret whsec_sim_local_test
+```
+
+Measured run against one local `uvicorn` process + Docker Postgres 16 + Redis 7:
+
+```text
+Elapsed:                 141.41s
+Orders created / ready:  300 / 300
+Orders picked / deliv:   300 / 300
+Final API statuses:      {'DELIVERED': 300}
+Location pings sent:     1232
+Offer accepts (200/409): 300 / 8
+Avg / Max READY->accept: 35.86s / 61.75s
+Peak rider load seen:    2 (limit=2)
+Double assignments:      0
+Over-capacity events:    0
+Errors:                  0
+Result:                  PASS
+```
+
+All 8 `409` responses were post-timeout accepts handled cleanly: the reserved slots were released and the orders were re-offered until all 300 delivered.
+
 ---
 
 ## Limitations and Honest Caveats
 
-- **Not yet built:** The 200-order / 100-rider load simulator script, deployment config (`Dockerfile` / hosted environment), and bonus features (2-order route batching, surge-aware dispatch, rate limiting).
+- **Not yet built:** Deployment config (`Dockerfile` / hosted environment) and bonus features (2-order route batching, surge-aware dispatch, rate limiting).
+- **Single-process dispatch contention under polling load:** In the 100-rider / 300-order local run above, `Avg READY->accept` reached `35.86s` because one `uvicorn` process shared its event loop and default SQLAlchemy pool (`pool_size=5, max_overflow=10`) with 100 riders continuously polling `GET /api/riders/:id/offers` plus the in-process dispatch worker. Running the worker standalone (`ENABLE_DISPATCH_WORKER=false` on API + `python -m app.workers.dispatch_worker`), sizing the DB pool, and using push notifications instead of polling would reduce that latency sharply.
 - **No menu price catalog:** `POST /api/orders` verifies the restaurant exists and computes `total` server-side with `Decimal`, but item `unit_price` currently comes from the request payload rather than a server-side menu table.
 - **ETA is geometric, not traffic-aware:** Haversine distance times `1.25` at `25 km/h` ignores live traffic, road closures, and restaurant prep time.
 - **Inline Redis pruning:** `find_nearest_online_riders()` prunes stale riders on each lookup; at 100k+ riders, pruning should move to a periodic background job and Redis should shard by city.
