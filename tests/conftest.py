@@ -1,0 +1,15 @@
+"""Shared pytest configuration.
+
+Turns off the automatic background dispatch loop inside FastAPI lifespan so unit
+tests stay fast and deterministic. Dispatch tests call run_dispatch_tick() directly
+(or launch concurrent worker tasks explicitly) to test races reliably.
+"""
+
+import pytest
+
+from app.core.config import settings
+
+
+@pytest.fixture(autouse=True)
+def _disable_background_worker(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(settings, "enable_dispatch_worker", False)

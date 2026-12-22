@@ -1,0 +1,46 @@
+from pydantic_settings import BaseSettings, SettingsConfigDict
+
+
+DEV_JWT_SECRET = "dev-only-change-me-in-production-min-32-chars"
+
+
+class Settings(BaseSettings):
+    model_config = SettingsConfigDict(
+        env_file=".env",
+        env_file_encoding="utf-8",
+        extra="ignore",
+    )
+
+    app_name: str = "Tomato Live"
+    app_env: str = "development"
+    database_url: str = "postgresql+asyncpg://tomato:tomato_dev_password@localhost:5433/tomato"
+    redis_url: str = "redis://localhost:6379/0"
+    jwt_secret: str = DEV_JWT_SECRET
+    jwt_algorithm: str = "HS256"
+    jwt_expire_minutes: int = 1440
+    enable_eval_hooks: bool = False
+    payment_webhook_secret: str = ""
+    payment_webhook_tolerance_seconds: int = 300
+    rider_offline_seconds: int = 60
+    dispatch_search_radius_km: float = 5.0
+    offer_timeout_seconds: int = 30
+    dispatch_poll_interval_seconds: float = 0.25
+    dispatch_retry_delay_seconds: float = 2.0
+    enable_dispatch_worker: bool = True
+    avg_rider_speed_kmh: float = 25.0
+    road_distance_factor: float = 1.25
+    sse_heartbeat_seconds: float = 15.0
+    openai_api_key: str = ""
+    openai_model: str = "gpt-4o-mini"
+    support_accept_delay_minutes: int = 5
+    support_prep_delay_minutes: int = 15
+
+    def validate_for_env(self) -> None:
+        if self.app_env.lower() == "production":
+            if not self.jwt_secret or self.jwt_secret == DEV_JWT_SECRET:
+                raise RuntimeError("JWT_SECRET must be set to a strong unique value in production")
+            if len(self.jwt_secret) < 32:
+                raise RuntimeError("JWT_SECRET must be at least 32 characters in production")
+
+
+settings = Settings()

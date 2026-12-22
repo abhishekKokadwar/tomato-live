@@ -1,0 +1,290 @@
+# ARCHITECTURE.md
+
+Living design log for Tomato Live. Updated module by module with decisions, alternatives, and failure cases.
+
+## Scale Target
+- 50,000 orders/day in one city (average ~0.6 orders/sec, peak bursts much higher).
+- Rider GPS pings every 5 seconds (100 riders = 20 writes/sec; 1,000 riders = 200 writes/sec).
+- Dispatch offer acceptance timeout: 30 seconds.
+- Rider offline cutoff: 60 seconds without a location ping.
+
+## Module 0: Stack, Boundaries, and Initial Data Flow
+
+### Decisions
+
+1. **API framework: FastAPI (Python, managed with `uv`)**
+   - Why: fast iteration, native async I/O, built-in OpenAPI at `/docs`, clear separation between HTTP handlers, domain logic, and infrastructure.
+   - Alternative rejected: Go. Go offers lower latency and memory, but FastAPI fits the team's learning focus on backend concepts (transactions, locking, queues, SSE) with less boilerplate.
+
+2. **Source of truth: PostgreSQL 16 (async SQLAlchemy + `asyncpg`)**
+   - Why: ACID transactions, row-level locking (`SELECT ... FOR UPDATE`), `UNIQUE` constraints for idempotency, and `SKIP LOCKED` for durable job claiming.
+   - Alternative rejected: in-memory Python locks. Python locks only coordinate coroutines inside one process and vanish on crash or horizontal scaling.
+
+3. **Hot location store and live fan-out: Redis 7 (GEO + Pub/Sub)**
+   - Why: high-frequency 5s pings overwrite coordinates in memory via `GEOADD` without hammering PostgreSQL disk/WAL. `GEOSEARCH` handles radius queries fast.
+   - Caveat tracked for Module 4: Redis GEO members do not have per-member TTLs. Freshness (60s offline rule) requires a companion structure (e.g., timestamp sorted set or expiring key).
+   - Alternative rejected (for now): PostGIS. Stronger durability and SQL joins, but more write overhead on frequent pings and heavier setup.
+
+4. **Realtime tracking: Server-Sent Events (SSE)**
+   - Why: customer live tracking is one-way (`server -> customer`) over plain HTTP (`GET /api/orders/:id/track`). Built-in reconnect support, standard `Authorization` headers, easy testing with `curl -N`.
+   - Alternative rejected: WebSocket. Two-way persistent connections add heartbeat, reconnect, and browser auth-header complexity that customer tracking does not need.
+
+5. **Dispatch queue strategy (flagged during initial design review, finalized in Module 5)**
+   - Problem found in initial sketch: writing `READY` to PostgreSQL and pushing a job to Redis as two separate calls creates a **dual-write bug**. If the API crashes between the two writes, the order stays `READY` forever with no dispatch job.
+   - Planned solution: store a durable job/outbox row inside **the same PostgreSQL transaction** that marks the order `READY`. Workers claim jobs with `SELECT ... FOR UPDATE SKIP LOCKED`.
+   - Open decision for Module 5: reserve rider capacity on offer creation (prevents over-offering, requires release on 30s expiry) vs check capacity atomically on accept (simpler expiry, possible `409 Conflict` if rider taps two offers).
+
+6. **Payment webhook security (planned for Module 3)**
+   - Verify HMAC-SHA256 over `"<t>.<raw_body>"` using the exact raw request bytes before JSON parsing.
+   - Reject timestamps outside a freshness window (stops delayed replays).
+   - Deduplicate event `id` via PostgreSQL `UNIQUE` constraint (stops replays inside the window and concurrent duplicate deliveries).
+   - Return `200 OK` for already-processed valid events so the provider stops retrying.
+
+7. **Health endpoint (`/health`)**
+   - Checks both PostgreSQL (`SELECT 1`) and Redis (`PING`). Returns `503 Service Unavailable` when either dependency is down so orchestrators and load balancers do not route traffic to a broken instance.
+
+### Failure Cases Captured So Far
+- API crashes after committing `READY`, before notifying Redis -> solved by PostgreSQL outbox/job table in the same transaction.
+- Attacker replays an old captured payment webhook -> blocked by timestamp `t` signed inside the HMAC.
+- Attacker or provider replays a valid webhook 10 seconds later -> blocked by PostgreSQL `UNIQUE` constraint on event `id`.
+- Customer reconnects to SSE and misses an earlier Redis Pub/Sub message -> solved in Module 6 by sending the current snapshot from PostgreSQL/Redis before subscribing to live events.
+- Redis or PostgreSQL goes down while API process stays alive -> `/health` reports `degraded` with HTTP `503`.
+
+## Module 1 (M1): Auth, Roles, Validation, Error Format, and Eval Actors
+
+### Decisions
+
+1. **One `actors` table for all roles (`customer`, `restaurant`, `rider`, `admin`)**
+   - Stored with `VARCHAR(20)` + SQL `CHECK` constraint instead of a PostgreSQL native `ENUM` so future role changes stay simple inside Alembic migrations.
+   - `active_load` and `capacity` live on `actors` with `CHECK (capacity >= 1)` and `CHECK (active_load >= 0 AND active_load <= capacity)` so PostgreSQL itself blocks rider over-capacity even if application code has a bug.
+   - `email` and `password_hash` are nullable with a `UNIQUE` index on `email`. PostgreSQL allows multiple `NULL` values in a unique index, so eval actors do not need fake emails or password hashes.
+
+2. **Public registration vs admin accounts**
+   - `POST /api/auth/register` restricts `role` to `customer | restaurant | rider`. Nobody can self-register as `admin`.
+   - Passwords are hashed with Argon2id via `pwdlib[argon2]`. Never stored or logged in plaintext.
+   - `POST /api/auth/login` returns the exact same `401` message (`Invalid email or password`) whether the email is unknown or the password is wrong, preventing account enumeration.
+
+3. **JWT auth (`HS256`) and role dependencies**
+   - Payload holds only `sub` (actor UUID), `role`, `iat`, and `exp`. JWT payloads are Base64URL-encoded, not encrypted, so anyone holding the token can read them. The HMAC signature prevents tampering.
+   - `HTTPBearer(auto_error=False)` guarantees missing/malformed tokens return `401 Unauthorized` in our uniform error format instead of FastAPI's default `403`.
+   - `require_roles(...)` enforces authorization (`403 Forbidden`) separately from authentication (`401 Unauthorized`).
+   - `GET /api/auth/me` also confirms the actor row still exists in PostgreSQL.
+   - `settings.validate_for_env()` refuses to start in `production` if `JWT_SECRET` is missing, weak, or left at the dev default.
+
+4. **One consistent error envelope**
+   - Global handlers in `app/core/errors.py` convert `AppError`, `RequestValidationError`, `StarletteHTTPException`, and unexpected exceptions into `{"error": {"code", "message", "details"}}`.
+   - Unexpected exceptions return a generic `500` without leaking tracebacks or secrets.
+
+5. **Eval actor hook (`POST /api/eval/actors`)**
+   - Gated by `ENABLE_EVAL_HOOKS` (default `false`). When disabled, it returns `404 Not Found` so the disabled test endpoint behaves as if it does not exist.
+   - Generates UUID actors with deterministic small coordinate offsets around `near` (Module 4 will also seed riders into Redis GEO).
+
+6. **Database migrations with Alembic**
+   - Schema changes live in `alembic/versions/` rather than ad-hoc `create_all()` calls, so local Docker Postgres and deployed managed Postgres stay in sync.
+   - Local dev uses Docker Compose PostgreSQL; deployment only changes `DATABASE_URL` (e.g., Neon, Supabase Postgres, Render, or Railway) with zero code changes.
+
+### Failure Cases Captured in M1
+- Missing, malformed, wrong-secret, or expired JWT -> `401` in uniform error format.
+- Valid `customer` token hitting a `rider`-only dependency -> `403` in uniform error format.
+- Self-registration with `role="admin"`, malformed email, short password, or only one of `lat`/`lng` -> `422` with field-level `details`.
+- Duplicate email registration (including concurrent requests) -> PostgreSQL `UNIQUE` violation caught as `IntegrityError`, rolled back, returned as `409 EMAIL_EXISTS`.
+- `POST /api/eval/actors` called while `ENABLE_EVAL_HOOKS=false` -> `404 NOT_FOUND`.
+- Server booted with `APP_ENV=production` and default `JWT_SECRET` -> startup fails fast with `RuntimeError`.
+
+## Module 2 (M2): Orders, State Machine, and Idempotent Creation
+
+### Decisions
+
+1. **Exact decimal money (`NUMERIC(10, 2)` and Python `Decimal`)**
+   - `NUMERIC(10, 2)` stores 10 digits total, 2 after the decimal (up to `99,999,999.99`).
+   - Avoids IEEE-754 binary `FLOAT` rounding bugs (e.g., `0.1 + 0.2 = 0.30000000000000004`) that break exact payment amount comparisons in Module 3.
+   - `total` is always computed server-side from `items` (`qty * unit_price`), never trusted from the client.
+   - `OrderOut` serializes `total` as a JSON number quantized to 2 decimals while PostgreSQL and Python arithmetic stay strictly `Decimal`.
+
+2. **Per-customer idempotency (`UNIQUE (customer_id, idempotency_key)`)**
+   - Scoping the unique constraint to `(customer_id, idempotency_key)` prevents customer B using `"key-1"` from colliding with or reading customer A's order.
+   - `request_hash` (SHA-256 of canonical `restaurant_id`, `items`, and `dropoff`) catches key reuse with a modified payload and rejects it with `409 IDEMPOTENCY_KEY_REUSED`.
+   - Under simultaneous duplicate requests, PostgreSQL arbitrates the unique index lock: the winner commits (`201 Created`); the loser hits `IntegrityError`, rolls back, reads the committed row, checks `request_hash`, and returns the same order (`200 OK`).
+
+3. **Order state machine (`app/services/order_state.py`)**
+   - Legal transitions: `PLACED -> ACCEPTED -> READY -> PICKED_UP -> DELIVERED`, plus `CANCELLED` from `PLACED`, `ACCEPTED`, or `READY` (before pickup). `DELIVERED` and `CANCELLED` are terminal.
+   - Authorization is checked before state legality: unauthorized callers get `403 FORBIDDEN` instead of probing order state via `409`.
+   - Illegal transitions and accepting an unpaid order (`payment_status != SUCCEEDED`) return `409 Conflict` because the syntax and role are valid, while the request conflicts with current state.
+   - `POST /api/orders/:id/status` locks the order row with `SELECT ... FOR UPDATE` so simultaneous transitions (such as `CANCELLED` vs `PICKED_UP`) serialize cleanly instead of overwriting each other.
+
+4. **Ownership checks on `GET /api/orders/:id`**
+   - Only `admin`, owning `customer`, owning `restaurant`, or assigned `rider` can read an order (stops IDOR across customers/restaurants/riders).
+
+### Failure Cases Captured in M2
+- Two identical `POST /api/orders` requests arrive concurrently with the same `Idempotency-Key` -> PostgreSQL unique index allows exactly one insert; the second returns the original order (`200 OK`).
+- Same `Idempotency-Key` reused with a different cart or restaurant -> `409 IDEMPOTENCY_KEY_REUSED`.
+- Client skips states (`PLACED -> DELIVERED`) or retries the same state (`READY -> READY`) -> `409 INVALID_TRANSITION`.
+- Restaurant accepts order while `payment_status == PENDING` -> `409 PAYMENT_REQUIRED`.
+- Customer cancels simultaneously as rider marks `PICKED_UP` -> `SELECT ... FOR UPDATE` ensures only one wins and the other sees the new state and gets `409 INVALID_TRANSITION`.
+- Customer B calls `GET /api/orders/:id` for Customer A's order -> `403 FORBIDDEN`.
+- **Policy update (Option B):** Customers can cancel only in `PLACED` or `ACCEPTED`. Trying to cancel in `READY` returns `409 CANNOT_CANCEL_READY`. Restaurants and admins can still cancel in `READY` (Module 5 will release any reserved rider load in the same transaction).
+
+## Module 3 (M6): Payment Webhook Security and Idempotency
+
+### Decisions
+
+1. **HMAC-SHA256 verification over exact raw bytes**
+   - `POST /api/payments/webhook` reads `await request.body()` before JSON parsing so whitespace, key order, and number formatting match exactly what the payment provider signed.
+   - Header format: `X-Signature: t=<unix seconds>,v1=<hex HMAC-SHA256(secret, "<t>.<raw body>")>`.
+   - Uses `hmac.compare_digest()` (constant-time comparison) to prevent timing side-channel attacks.
+   - Fails closed with `500 WEBHOOK_SECRET_NOT_CONFIGURED` if `PAYMENT_WEBHOOK_SECRET` is empty.
+   - Secret is loaded strictly from environment (`PAYMENT_WEBHOOK_SECRET`), never hardcoded in source control.
+
+2. **Two-layer replay protection**
+   - Layer 1 (delayed replay): rejects timestamps older or newer than `payment_webhook_tolerance_seconds` (default 300s) with `401 WEBHOOK_TIMESTAMP_OUT_OF_RANGE`.
+   - Layer 2 (in-window and concurrent replay): `payment_events.event_id` is a PostgreSQL `PRIMARY KEY`. Checking after `SELECT ... FOR UPDATE` on the order row plus catching `IntegrityError` guarantees each event is processed at most once.
+
+3. **Return `200 OK` on duplicate valid events (not `409`)**
+   - Payment providers use at-least-once delivery and treat `4xx` responses as delivery failures, retrying repeatedly or disabling the endpoint. Returning `200 {"status": "duplicate", ...}` acknowledges safe receipt and stops retries.
+
+4. **Payment state separated from order acceptance**
+   - `payment.succeeded` verifies `amount == order.total` (quantized `Decimal`) and sets `order.payment_status = SUCCEEDED`, keeping `order.status = PLACED` so the restaurant transitions `PLACED -> ACCEPTED` explicitly (gated on `payment_status == SUCCEEDED`).
+   - Late `payment.failed` events never downgrade an already-`SUCCEEDED` payment.
+   - If `payment.succeeded` arrives after an order is `CANCELLED`, it is still recorded and marked `SUCCEEDED` so ops can detect and refund it.
+
+### Failure Cases Captured in M3
+- Missing, malformed, or forged `X-Signature` -> `401 INVALID_SIGNATURE`.
+- Valid body tampered by even one space or digit after signing -> `401 INVALID_SIGNATURE`.
+- Valid webhook replayed after 300s (or with spoofed timestamp) -> `401`.
+- Valid webhook replayed within 300s (sequential or concurrent) -> `200 {"status": "duplicate"}`, single row in `payment_events`.
+- Signed webhook with wrong `amount` -> `400 AMOUNT_MISMATCH`, order remains `PENDING`.
+- Late `payment.failed` arriving after `payment.succeeded` -> `200 {"status": "ignored"}`, payment remains `SUCCEEDED`.
+- Empty `PAYMENT_WEBHOOK_SECRET` -> fails closed with `500`.
+
+## Module 4 (M3): Rider Locations, Redis GEO, and 60s Offline Cutoff
+
+### Decisions
+
+1. **Redis GEO instead of PostgreSQL for 5-second GPS pings**
+   - Updating PostgreSQL rows every 5 seconds creates heavy disk, WAL, and MVCC vacuum churn (5,000 riders = 1,000 updates/sec).
+   - Redis keeps coordinates in memory as a geohash-scored sorted set (`riders:geo`), updating positions in microseconds and answering radius lookups via `GEOSEARCH`.
+   - `POST /api/riders/:id/location` does not query PostgreSQL on the hot path.
+
+2. **Companion freshness sorted set (`riders:last_seen`)**
+   - Redis GEO members cannot have individual per-member TTLs. Running `EXPIRE riders:geo 60` would wipe all riders at once or never expire silent ones.
+   - We pair `riders:geo` with `riders:last_seen` (`score = unix_timestamp`, `member = rider_id`).
+   - Both keys are updated together in one Redis pipeline (`MULTI/EXEC`, 1 network round trip).
+   - On every nearest-rider query, we prune riders silent > 60 seconds from both keys (`ZRANGEBYSCORE` + `ZREM`), run `GEOSEARCH ... ASC WITHDIST`, and double-check returned timestamps with a single `ZMSCORE` call.
+
+3. **Coordinate order safety**
+   - Redis `GEOADD`, `GEOSEARCH`, and `GEOPOS` all use **`(longitude, latitude)`** order, opposite of `(lat, lng)` used in API JSON. All conversion lives in `app/services/location_store.py`.
+
+4. **Authorization on location pings**
+   - Rider A calling `POST /api/riders/<rider-B-id>/location` with a valid Rider A token returns `403 FORBIDDEN` (the route exists and auth succeeded, but Rider A cannot spoof Rider B's coordinates).
+   - Admins are also permitted to post locations for ops/testing support.
+
+5. **Eval rider seeding**
+   - `POST /api/eval/actors` seeds created riders into Redis GEO with fresh timestamps in one pipeline so they are immediately discoverable for dispatch; later pings overwrite cleanly.
+
+### Failure Cases Captured in M4
+- Rider sends `lat > 90` or `lng > 180` -> `422 VALIDATION_ERROR`.
+- Missing token -> `401 UNAUTHORIZED`; customer role or Rider A updating Rider B -> `403 FORBIDDEN`.
+- Rider goes silent for more than 60 seconds -> pruned from `riders:last_seen` and `riders:geo`, excluded from `find_nearest_online_riders()`.
+- Silent rider resumes pinging -> re-added to both keys and immediately appears online again.
+- Rider goes stale right between pruning and `GEOSEARCH` -> caught by the `ZMSCORE` check before returning matches.
+
+## Module 5 (M4): Async Dispatch Worker, Durable Queue, and Concurrency Safety
+
+### Decisions
+
+1. **PostgreSQL durable queue (`dispatch_jobs`) instead of Redis queue**
+   - Avoids the dual-write bug: marking `order.status = READY` and inserting the `dispatch_jobs` row happen inside the **same PostgreSQL transaction**.
+   - Workers claim jobs FIFO (`ORDER BY created_at ASC`) with `SELECT ... FOR UPDATE SKIP LOCKED`, so multiple workers split work cleanly without blocking each other or grabbing the same order twice.
+
+2. **Reserve capacity on offer creation**
+   - When a worker offers an order to a rider, it locks the rider row, verifies `active_load < capacity`, increments `active_load += 1`, inserts `dispatch_offers` (`status = PENDING`, `expires_at = now + 30s`), and moves the job to `WAITING_OFFER` in **one transaction**.
+   - Prevents offering a rider's last capacity slot to two orders at once.
+   - If the worker crashes before `COMMIT`, Postgres rolls back all three writes atomically. If it crashes after `COMMIT`, the next worker expires the offer after 30 seconds and releases the slot.
+   - Accepting an offer does not increment `active_load` again; it only assigns `order.rider_id`, marks the offer `ACCEPTED`, and marks the job `DONE`.
+
+3. **30-second timeout and post-timeout accept handling**
+   - Both the background expiry sweep (`expire_one_overdue_offer`) and `accept_offer()` enforce `expires_at`.
+   - If a rider taps accept at second 31 (even before the sweep runs), `accept_offer()` marks the offer `EXPIRED`, releases `active_load -= 1`, re-queues the job as `PENDING`, commits that cleanup, and returns `409 OFFER_EXPIRED`.
+   - When re-dispatching, riders already offered that order are skipped first so timeouts rotate to the next nearest eligible rider.
+
+4. **Database-enforced invariants and global lock order**
+   - Partial unique index `uq_dispatch_offers_one_pending_per_order` on `dispatch_offers(order_id) WHERE status = 'PENDING'` makes duplicate active offers impossible even under bugs.
+   - `actors` `CHECK (active_load >= 0 AND active_load <= capacity)` makes rider overload impossible.
+   - Every transaction acquires row locks in one strict order to prevent deadlocks:
+     `dispatch_jobs -> orders -> actors -> dispatch_offers`.
+   - Using PostgreSQL locks instead of Python `asyncio.Lock` ensures safety across multiple worker processes, API servers, and restarts.
+
+5. **Slot release on `CANCELLED` and `DELIVERED`**
+   - Cancelling a `READY` order cancels any `PENDING` offer and decrements `active_load` in the same transaction.
+   - Marking `PICKED_UP -> DELIVERED` decrements the assigned rider's `active_load` so the slot returns to the pool.
+
+6. **Deployment flexibility**
+   - `ENABLE_DISPATCH_WORKER=true` runs the async dispatch loop inside FastAPI `lifespan` for a single deployable.
+   - Can also run separately via `uv run python -m app.workers.dispatch_worker`.
+
+### Failure Cases Captured in M5
+- Two dispatch workers race for the same `READY` order -> `SKIP LOCKED` lets only one claim it; partial unique index blocks duplicate `PENDING` offers.
+- Two dispatch workers pick the same rider with 1 slot left -> `SELECT ... FOR UPDATE SKIP LOCKED` on `actors` lets only one reserve that slot; the other skips to the next rider.
+- Worker crashes mid-offer -> uncommitted Postgres transaction rolls back; committed offer expires after 30s and gets picked up by the next worker.
+- Rider accepts at second 31 -> rejected with `409 OFFER_EXPIRED`, slot released immediately, job re-queued to the next rider.
+- Order cancelled in `READY` while an offer is pending -> offer marked `CANCELLED`, job marked `CANCELLED`, rider slot freed in the same transaction.
+- Rider delivers order (`PICKED_UP -> DELIVERED`) -> rider slot freed for the next order.
+
+## Module 6 (M5): Live Tracking (SSE) and Dynamic ETA
+
+### Decisions
+
+1. **Server-Sent Events (`GET /api/orders/:id/track`) over Redis Pub/Sub**
+   - Each order has a Redis Pub/Sub channel `order:{order_id}:events`.
+   - Subscribe happens **before** building the initial `snapshot` event so updates arriving during setup cannot be dropped.
+   - `await db.close()` runs right before entering the streaming generator so open customer streams hold zero PostgreSQL connections.
+   - Sets `X-Accel-Buffering: no`, `Cache-Control: no-cache`, and emits `: keepalive\n\n` every 15s to prevent proxies from buffering or closing idle streams.
+   - Closes the stream cleanly once `DELIVERED` or `CANCELLED` is emitted.
+
+2. **Fan-out when one rider carries multiple orders (`capacity = 2`)**
+   - Redis maintains `rider:{rider_id}:active_orders` (set) and `order:{order_id}:route` (hash with status, restaurant coords, dropoff coords).
+   - One rider ping publishes a separate `location` event with a tailored ETA to **every** active order channel in that rider's set.
+   - Re-syncing route state when a client opens `/track` lets tracking self-heal even after a Redis restart.
+
+3. **ETA calculation (`app/services/tracking.py`)**
+   - Uses Haversine distance multiplied by `road_distance_factor` (default `1.25`) divided by `avg_rider_speed_kmh` (default `25.0`).
+   - While `READY` (rider assigned): sums `rider -> restaurant + restaurant -> customer` (`eta_target = "pickup_then_dropoff"`).
+   - While `PICKED_UP`: measures `rider -> customer` (`eta_target = "dropoff"`).
+   - Returns `null` when no rider GPS exists or once `DELIVERED`/`CANCELLED`.
+
+### Failure Cases Captured in M6
+- Customer temporarily disconnects and misses Pub/Sub messages -> reconnect immediately receives a fresh `snapshot` event from Postgres + Redis before live streaming resumes.
+- Unrelated customer tries to open `/api/orders/:id/track` -> `403 FORBIDDEN`.
+- Rider carrying 2 orders sends 1 ping -> both order channels receive separate events with each order's own ETA.
+- Idle proxy drops silent HTTP connections -> `: keepalive\n\n` heartbeat prevents timeouts.
+- Order reaches `DELIVERED` or `CANCELLED` -> route hash deleted, order removed from rider's active set, SSE stream closes cleanly.
+
+## Module 7 (M7): Grounded AI Support and Ops Delay Classification
+
+### Decisions
+
+1. **Tool-first architecture (zero invented statuses)**
+   - `POST /api/support/ask` always executes four real data tools before generating any answer:
+     `get_order_status`, `get_dispatch_history`, `get_rider_eta`, and `classify_delay_reason`.
+   - Every response returns `tool_calls` (the exact facts read from Postgres + Redis), `status`, `delay_reason`, `is_delayed`, `eta_seconds`, and `grounded_by` (`deterministic_tools` or `llm_with_tools`).
+
+2. **Ownership check inside the tool layer**
+   - `_resolve_order_for_actor()` verifies caller role and order ownership (`403 FORBIDDEN`) **before** any order data is read into the answer builder or optional LLM prompt. Prompt text in `question` cannot leak another customer's order.
+   - When a customer omits `order_id`, we resolve that customer's most recent order automatically.
+
+3. **Deterministic delay classification for ops**
+   - Labels derived strictly from real database and Redis signals:
+     `PAYMENT_PENDING`, `PAYMENT_FAILED`, `WAITING_RESTAURANT_ACCEPT`, `PREPARING`, `KITCHEN_PREP_DELAY`, `WAITING_RIDER_RESPONSE`, `OFFER_TIMED_OUT`, `NO_RIDER_AVAILABLE`, `RIDER_SIGNAL_LOST`, `RIDER_EN_ROUTE_TO_PICKUP`, `RIDER_EN_ROUTE_TO_DROPOFF`, `ORDER_DELIVERED`, `ORDER_CANCELLED`.
+   - `GET /api/support/ops/delays` (admin only) groups all active orders by `delay_reason`.
+
+4. **Optional LLM wrapper with grounded fallback**
+   - If `OPENAI_API_KEY` is configured, `_try_llm_answer()` calls the model with `temperature=0` and only the verified JSON tool outputs.
+   - If the key is missing, the HTTP call fails, or the reply does not contain the exact real `order.status`, it falls back cleanly to `compose_grounded_answer()`.
+
+### Failure Cases Captured in M7
+- Customer A asks about Customer B's `order_id` -> `403 FORBIDDEN` before any data enters the answer or LLM prompt.
+- No `OPENAI_API_KEY` configured (or LLM API outage / timeout) -> deterministic grounded answer still succeeds with `200 OK`.
+- LLM returns a wrong status (does not contain real `order.status`) -> rejected and replaced by deterministic grounded answer.
+- Order `READY` with 2 expired offers and no assigned rider -> classified `OFFER_TIMED_OUT`, answer cites `2 offer(s) timed out`.
+- Rider assigned / picked up with no GPS ping in > 60s -> classified `RIDER_SIGNAL_LOST`.
+- Non-admin calls `GET /api/support/ops/delays` -> `403 FORBIDDEN`.
