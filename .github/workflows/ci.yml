@@ -1,0 +1,183 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  PYTHON_VERSION: "3.12"
+  DATABASE_URL: postgresql+asyncpg://tomato:tomato_ci_password@localhost:5432/tomato
+  REDIS_URL: redis://localhost:6379/0
+
+jobs:
+  unit:
+    name: Unit tests
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up uv and Python
+        uses: astral-sh/setup-uv@v5
+        with:
+          python-version: ${{ env.PYTHON_VERSION }}
+          enable-cache: true
+
+      - name: Install locked dependencies
+        run: uv sync --locked
+
+      - name: Run pure unit tests (no DB or Redis required)
+        run: |
+          uv run pytest -v \
+            tests/test_health.py \
+            tests/test_m1_auth_and_eval.py \
+            tests/test_m2_orders.py::test_state_machine_legal_and_illegal_transitions \
+            tests/test_m4_locations.py::test_location_endpoint_auth_and_validation_unit \
+            tests/test_m5_dispatch.py::test_offers_endpoint_blocks_cross_rider_and_wrong_role_unit \
+            tests/test_m6_tracking.py::test_haversine_eta_and_sse_formatting_unit \
+            tests/test_m7_support.py::test_delay_classifier_and_answer_composer_unit \
+            tests/test_m7_support.py::test_llm_guard_rejects_hallucinated_status_unit
+
+  integration:
+    name: Integration tests and migrations
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    services:
+      postgres:
+        image: postgres:16-alpine
+        env:
+          POSTGRES_USER: tomato
+          POSTGRES_PASSWORD: tomato_ci_password
+          POSTGRES_DB: tomato
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U tomato -d tomato"
+          --health-interval 5s
+          --health-timeout 3s
+          --health-retries 10
+      redis:
+        image: redis:7-alpine
+        ports:
+          - 6379:6379
+        options: >-
+          --health-cmd "redis-cli ping"
+          --health-interval 5s
+          --health-timeout 3s
+          --health-retries 10
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up uv and Python
+        uses: astral-sh/setup-uv@v5
+        with:
+          python-version: ${{ env.PYTHON_VERSION }}
+          enable-cache: true
+
+      - name: Install locked dependencies
+        run: uv sync --locked
+
+      - name: Test migration upgrade, downgrade, and re-upgrade
+        run: |
+          uv run alembic upgrade head
+          uv run alembic downgrade base
+          uv run alembic upgrade head
+
+      - name: Run full pytest suite against live Postgres and Redis
+        run: uv run pytest -v
+
+  e2e:
+    name: End-to-end simulation
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    needs: [unit, integration]
+    services:
+      postgres:
+        image: postgres:16-alpine
+        env:
+          POSTGRES_USER: tomato
+          POSTGRES_PASSWORD: tomato_ci_password
+          POSTGRES_DB: tomato
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U tomato -d tomato"
+          --health-interval 5s
+          --health-timeout 3s
+          --health-retries 10
+      redis:
+        image: redis:7-alpine
+        ports:
+          - 6379:6379
+        options: >-
+          --health-cmd "redis-cli ping"
+          --health-interval 5s
+          --health-timeout 3s
+          --health-retries 10
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up uv and Python
+        uses: astral-sh/setup-uv@v5
+        with:
+          python-version: ${{ env.PYTHON_VERSION }}
+          enable-cache: true
+
+      - name: Install locked dependencies
+        run: uv sync --locked
+
+      - name: Apply database migrations
+        run: uv run alembic upgrade head
+
+      - name: Start API and run end-to-end simulator
+        env:
+          ENABLE_EVAL_HOOKS: "true"
+          PAYMENT_WEBHOOK_SECRET: whsec_ci_e2e_test
+          ENABLE_DISPATCH_WORKER: "true"
+        run: |
+          set -euo pipefail
+          uv run uvicorn app.main:app --host 127.0.0.1 --port 8000 > uvicorn.log 2>&1 &
+          SERVER_PID=$!
+          cleanup() {
+            STATUS=$?
+            if [ "$STATUS" -ne 0 ]; then
+              echo "=== uvicorn.log ==="
+              cat uvicorn.log || true
+            fi
+            kill "$SERVER_PID" 2>/dev/null || true
+            wait "$SERVER_PID" 2>/dev/null || true
+          }
+          trap cleanup EXIT
+
+          for i in $(seq 1 30); do
+            if curl -fsS http://127.0.0.1:8000/health > /dev/null; then
+              break
+            fi
+            sleep 1
+          done
+
+          curl -fsS http://127.0.0.1:8000/health
+          curl -fsS http://127.0.0.1:8000/docs > /dev/null
+          curl -fsS http://127.0.0.1:8000/openapi.json > /dev/null
+
+          uv run python scripts/simulate.py \
+            --base-url http://127.0.0.1:8000 \
+            --riders 25 \
+            --restaurants 5 \
+            --customers 15 \
+            --orders 50 \
+            --spread-seconds 5 \
+            --timeout-seconds 60 \
+            --webhook-secret whsec_ci_e2e_test
