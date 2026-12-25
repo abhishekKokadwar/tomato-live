@@ -17,3 +17,5 @@ def _disable_background_worker(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(settings, "rate_limit_enabled", False)
     # Most tests order by name and price; menu pricing has its own tests.
     monkeypatch.setattr(settings, "enable_eval_hooks", True)
+    # A real key in .env must never be spent by tests.
+    monkeypatch.setattr(settings, "llm_api_key", "")

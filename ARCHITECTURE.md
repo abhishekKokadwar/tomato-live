@@ -375,7 +375,7 @@ erDiagram
 
 ### Failure Cases Captured in M7
 - Customer A asks about Customer B's `order_id` -> `403 FORBIDDEN` before any data enters the answer or LLM prompt.
-- No `LLM_API_KEY` configured (or LLM API outage / timeout) -> deterministic grounded answer still succeeds with `200 OK`.
+- No LLM key configured (or LLM API outage, timeout, or used-up daily limit) -> deterministic grounded answer still succeeds with `200 OK`.
 - LLM returns a wrong status or an invented number, or skips the tools -> rejected and replaced by the deterministic grounded answer.
 - Order is late but its current step is fine -> the answer names the slowest stage. It used to say only that the rider was on the way.
 - Order `READY` with 2 expired offers and no assigned rider -> classified `OFFER_TIMED_OUT`, answer cites `2 offer(s) timed out`.
@@ -395,7 +395,7 @@ erDiagram
 
 7. **Prices come from `menu_items`.** Orders copy the name and price, so later menu edits never change a past order. If the customer sends the price they saw and it differs, the order is refused instead of charging a surprise. Restaurants without a menu cannot take orders, except when `ENABLE_EVAL_HOOKS` is on: the evaluation tests have no way to create a menu.
 8. **The idempotency hash covers the request, not the resolved prices**, so a retry after a price change still returns the original order.
-9. **Gemini through its OpenAI-style API**, so changing provider is a setting. The model only words facts that the tools already fetched.
+9. **OpenRouter through its OpenAI-style API**, so changing model or provider is a setting. Of the free models tried, Nemotron 3.5 Super was the one that was available, called all the tools in one turn, and answered in 3 to 4 seconds. OpenRouter tries the next model in `LLM_MODEL` when one is busy.
 
 ### Failure Cases Captured in M8
 - Customer edits `unit_price` to pay less -> `409 PRICE_MISMATCH`.

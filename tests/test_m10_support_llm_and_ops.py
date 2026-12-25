@@ -9,7 +9,7 @@ import pytest
 from httpx import ASGITransport, AsyncClient
 from sqlalchemy import update
 
-from app.core.config import settings
+from app.core.config import Settings, settings
 from app.core.logs import JsonFormatter
 from app.core.security import ActorRole
 from app.main import app, lifespan
@@ -83,6 +83,22 @@ async def test_model_calls_tools_and_gets_the_real_facts_unit(monkeypatch) -> No
     assert second["messages"][2]["extra_content"] == {"sig": "abc"}
     assert json.loads(second["messages"][3]["content"]) == FACTS["get_order_status"]
     assert json.loads(third["messages"][-1]["content"]) == {"error": "unknown tool"}
+
+
+async def test_backup_models_go_only_to_openrouter_unit(monkeypatch) -> None:
+    monkeypatch.setattr(settings, "llm_model", "main, backup")
+    for url, models in (("https://openrouter.ai/api/v1", ["main", "backup"]), ("https://x/v1", None)):
+        monkeypatch.setattr(settings, "llm_base_url", url)
+        model = FakeModel(monkeypatch, _say("no tools"))
+        await _ask()
+        assert model.requests[0]["model"] == "main"
+        assert model.requests[0].get("models") == models
+
+
+def test_openrouter_key_name_is_accepted_unit(monkeypatch) -> None:
+    monkeypatch.delenv("LLM_API_KEY", raising=False)
+    monkeypatch.setenv("OPENROUTER_API_KEY", "k")
+    assert Settings(_env_file=None).llm_api_key == "k"
 
 
 @pytest.mark.parametrize(

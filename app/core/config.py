@@ -1,4 +1,4 @@
-from pydantic import Field
+from pydantic import AliasChoices, Field
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 DEV_JWT_SECRET = "dev-only-change-me-in-production-min-32-chars"
@@ -43,10 +43,16 @@ class Settings(BaseSettings):
     traffic_enabled: bool = True
     city_utc_offset_hours: float = 5.5
     sse_heartbeat_seconds: float = 15.0
-    # Any provider with an OpenAI-style chat API works; the default is Google Gemini.
-    llm_api_key: str = ""
-    llm_base_url: str = "https://generativelanguage.googleapis.com/v1beta/openai"
-    llm_model: str = "gemini-3.5-flash-lite"
+    # Any provider with an OpenAI-style chat API works; the default is OpenRouter. Extra
+    # comma-separated models are tried in order when one is busy (an OpenRouter feature).
+    llm_api_key: str = Field(
+        default="", validation_alias=AliasChoices("LLM_API_KEY", "OPENROUTER_API_KEY")
+    )
+    llm_base_url: str = "https://openrouter.ai/api/v1"
+    llm_model: str = (
+        "nvidia/nemotron-3.5-super-vl:free,google/gemma-4-31b-it:free,"
+        "google/gemma-4-26b-a4b-it:free"
+    )
     support_accept_delay_minutes: int = 5
     support_prep_delay_minutes: int = 15
     support_total_delay_minutes: int = 45

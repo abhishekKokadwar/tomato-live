@@ -18,7 +18,7 @@ Tomato Live is a FastAPI, PostgreSQL, and Redis backend for order dispatch and l
 | M4 Dispatch, 30s offers, safe in parallel | Done | `app/services/dispatch.py`, `app/workers/` |
 | M5 Live tracking (SSE) with ETA | Done | `app/services/tracking.py` |
 | M6 Signed, idempotent payment webhook | Done | `app/routers/payments.py` |
-| M7 Grounded support answers, delay reasons | Done (Gemini words the answer when `LLM_API_KEY` is set) | `app/services/support.py` |
+| M7 Grounded support answers, delay reasons | Done (an LLM calls the tools and answers when `OPENROUTER_API_KEY` is set) | `app/services/support.py` |
 | G1 Dispatch race tests | Done | `tests/test_m5_dispatch.py`, `tests/test_m8_hardening.py` |
 | G2 Simulator | Done | `scripts/simulate.py` |
 | Bonus: batching, surge-aware dispatch, rate limiting | Done | see [Bonus features](#8-bonus-features) |
@@ -117,7 +117,7 @@ An accept that ties with the expiry sweep waits for the same lock and gets `409 
 ### 7. Grounded AI support and ops delay classification
 `POST /api/support/ask` answers "where is my order?" and "why is it late?" from four tools: `get_order_status`, `get_dispatch_history`, `get_rider_eta`, and `classify_delay_reason`.
 
-- **The model calls the tools.** With `LLM_API_KEY` set (Gemini by default), the model gets the question and the tool list, chooses what to look up, and writes the reply. `llm_tools_used` shows what it called.
+- **The model calls the tools.** With `OPENROUTER_API_KEY` set, the model (Nemotron 3.5 Super on OpenRouter's free tier, with two Gemma models as backups) gets the question and the tool list, chooses what to look up, and writes the reply. `llm_tools_used` shows what it called.
 - **It cannot reach another order.** Ownership is checked first (`403`), and the tools take no arguments, so no wording of the question can point one at someone else's order.
 - **Its reply is checked.** A reply with a wrong status, a number the tools never returned, or no tool call at all is thrown away.
 - **It always answers.** Without a key, or when a reply is rejected, a plain answer is built from the same facts. `grounded_by` says which one you got.
@@ -171,7 +171,7 @@ app/
 ├── routers/               # Thin HTTP endpoints
 └── workers/               # Standalone or in-process dispatch worker loop
 alembic/versions/          # Migrations 0001 through 0006
-tests/                     # Unit and live Docker integration tests (66 total)
+tests/                     # Unit and live Docker integration tests (68 total)
 scripts/                   # Load simulator, live contract check, demo logins
 Dockerfile, docker-compose.prod.yml   # Production stack
 ARCHITECTURE.md            # Diagram, data model, trade-offs, failure cases
@@ -199,7 +199,7 @@ Copy `.env.example` to `.env` and set values as needed:
 - `JWT_SECRET` (must be unique and >= 32 chars when `APP_ENV=production`)
 - `ENABLE_EVAL_HOOKS` (`false` by default; set `true` for automated evaluation)
 - `PAYMENT_WEBHOOK_SECRET` (empty by default; set `whsec_aiopen_r2_test` for evaluation)
-- `LLM_API_KEY` (optional, a [Gemini API key](https://aistudio.google.com/apikey); template answers are used when unset)
+- `OPENROUTER_API_KEY` (optional, an [OpenRouter key](https://openrouter.ai/settings/keys); template answers are used when unset). For another OpenAI-style provider, set `LLM_API_KEY`, `LLM_BASE_URL`, and `LLM_MODEL`
 
 ### 3. Run migrations and start the API
 ```powershell
@@ -266,7 +266,7 @@ uv run pytest -v
 Latest verified run against Docker PostgreSQL 16 (`localhost:5433`) and Redis 7 (`localhost:6379`) with migrations `0001` through `0006`:
 
 ```text
-66 passed
+68 passed
 ```
 
 Coverage includes:
@@ -324,6 +324,7 @@ One API container with two processes on a laptop, sharing it with the benchmark,
 - **Inline Redis pruning:** `find_nearest_online_riders()` prunes stale riders on each lookup; at 100k+ riders, pruning should move to a periodic background job and Redis should shard by city.
 - **SSE Pub/Sub connections:** Each active SSE watcher currently opens one Redis Pub/Sub subscription; very high concurrency should share one subscription per order inside each API worker.
 - **Single host:** the live deployment has no failover, and backups sit on the same disk as the database. They cover mistakes, not a lost server. Managed PostgreSQL and Redis are the next step.
+- **Free LLM tier:** the key allows 50 free requests a day, about 25 answers. After that, or when every model is busy, the template answer is used.
 - **LLM guard is pattern-based:** a wrong number written in words ("ten minutes") would not be caught.
 - **No tracing or metrics history:** logs carry request IDs and `/ops/metrics` shows the present, but nothing stores or graphs them over time.
 
@@ -334,4 +335,4 @@ One API container with two processes on a laptop, sharing it with the benchmark,
 | Date | Tool | Used for | How it was checked |
 | --- | --- | --- | --- |
 | 22 Dec 2026 | Antigravity and Claude Code | Development and debugging of the first version | 35 tests, the load simulator, and GitHub Actions |
-| 25 Dec 2026 | Claude Code (Claude Opus 5.6) | Reviewed the code against the brief. Wrote the batching, surge, rate limiting, and menu features, the dispatch concurrency change, the edge-case fixes, their tests, `scripts/check_live.py`, the container setup, and these docs. A second review found and fixed the accept/expiry race and the offline prune race, and rebuilt the ETA. Later added LLM tool calling with a stricter guard, ops metrics, request logs, backups, and the uptime check | 66 tests; the new tests were confirmed to fail with the fixes removed; load simulator before and after; full contract check on the live deployment |
+| 25 Dec 2026 | Claude Code (Claude Opus 5.6) | Reviewed the code against the brief. Wrote the batching, surge, rate limiting, and menu features, the dispatch concurrency change, the edge-case fixes, their tests, `scripts/check_live.py`, the container setup, and these docs. A second review found and fixed the accept/expiry race and the offline prune race, and rebuilt the ETA. Later added LLM tool calling with a stricter guard, ops metrics, request logs, backups, and the uptime check, and compared free models with real calls | 68 tests; the new tests were confirmed to fail with the fixes removed; load simulator before and after; full contract check on the live deployment |
