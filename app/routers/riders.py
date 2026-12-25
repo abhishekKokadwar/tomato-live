@@ -24,12 +24,11 @@ from app.schemas.riders import (
     RiderOfferSummary,
 )
 from app.services.dispatch import accept_offer
-from app.services.location_store import get_rider_location, update_rider_location
+from app.services.location_store import update_rider_location
 from app.services.tracking import (
-    build_tracking_payload,
     publish_order_event,
     publish_rider_location_updates,
-    sync_active_order_route,
+    sync_order_tracking,
 )
 
 router = APIRouter(prefix="/api/riders", tags=["riders"])
@@ -145,30 +144,7 @@ async def accept_rider_offer(
     order = await db.scalar(select(Order).where(Order.id == offer.order_id))
     if order is not None:
         restaurant = await db.scalar(select(Actor).where(Actor.id == order.restaurant_id))
-        rest_lat = restaurant.lat if restaurant else None
-        rest_lng = restaurant.lng if restaurant else None
-        await sync_active_order_route(
-            redis,
-            order_id=order.id,
-            order_status=order.status,
-            rider_id=rider_id,
-            restaurant_lat=rest_lat,
-            restaurant_lng=rest_lng,
-            dropoff_lat=order.dropoff_lat,
-            dropoff_lng=order.dropoff_lng,
-        )
-        rider_loc = await get_rider_location(redis, rider_id)
-        payload = build_tracking_payload(
-            order_id=order.id,
-            order_status=order.status,
-            rider_id=rider_id,
-            rider_lat=rider_loc.lat if rider_loc else None,
-            rider_lng=rider_loc.lng if rider_loc else None,
-            restaurant_lat=rest_lat,
-            restaurant_lng=rest_lng,
-            dropoff_lat=order.dropoff_lat,
-            dropoff_lng=order.dropoff_lng,
-        )
+        payload = await sync_order_tracking(redis, order, restaurant)
         await publish_order_event(redis, order.id, "status", payload)
 
     return AcceptOfferOut(

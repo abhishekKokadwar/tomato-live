@@ -42,15 +42,13 @@ from app.schemas.orders import (
     OrderStatusUpdateRequest,
 )
 from app.services.dispatch import enqueue_dispatch_job, handle_order_terminal_transition
-from app.services.location_store import get_rider_location
 from app.services.order_state import validate_transition
 from app.services.tracking import (
     TERMINAL_STATUSES,
-    build_tracking_payload,
     format_sse,
     order_channel,
     publish_order_event,
-    sync_active_order_route,
+    sync_order_tracking,
 )
 
 router = APIRouter(prefix="/api/orders", tags=["orders"])
@@ -412,31 +410,7 @@ async def update_order_status(
 
     # Sync Redis tracking state and push the status update to any SSE watchers.
     restaurant = await db.scalar(select(Actor).where(Actor.id == order.restaurant_id))
-    rest_lat = restaurant.lat if restaurant else None
-    rest_lng = restaurant.lng if restaurant else None
-    await sync_active_order_route(
-        redis,
-        order_id=order.id,
-        order_status=order.status,
-        rider_id=order.rider_id,
-        restaurant_lat=rest_lat,
-        restaurant_lng=rest_lng,
-        dropoff_lat=order.dropoff_lat,
-        dropoff_lng=order.dropoff_lng,
-    )
-    rider_loc = await get_rider_location(redis, order.rider_id) if order.rider_id else None
-    event_payload = build_tracking_payload(
-        order_id=order.id,
-        order_status=order.status,
-        rider_id=order.rider_id,
-        rider_lat=rider_loc.lat if rider_loc else None,
-        rider_lng=rider_loc.lng if rider_loc else None,
-        restaurant_lat=rest_lat,
-        restaurant_lng=rest_lng,
-        dropoff_lat=order.dropoff_lat,
-        dropoff_lng=order.dropoff_lng,
-        event_ts=now.timestamp(),
-    )
+    event_payload = await sync_order_tracking(redis, order, restaurant)
     await publish_order_event(redis, order.id, "status", event_payload)
 
     return _to_order_out(order)
@@ -500,8 +474,6 @@ async def track_order(
         )
 
     restaurant = await db.scalar(select(Actor).where(Actor.id == order.restaurant_id))
-    rest_lat = restaurant.lat if restaurant else None
-    rest_lng = restaurant.lng if restaurant else None
 
     # Step 1: Subscribe to Redis Pub/Sub BEFORE reading the snapshot so no live
     # update arriving mid-setup gets dropped.
@@ -512,30 +484,8 @@ async def track_order(
     # before we were listening, so this is the only way to see it.
     await db.refresh(order)
 
-    # Refresh Redis route cache so tracking self-heals even after a Redis restart.
-    await sync_active_order_route(
-        redis,
-        order_id=order.id,
-        order_status=order.status,
-        rider_id=order.rider_id,
-        restaurant_lat=rest_lat,
-        restaurant_lng=rest_lng,
-        dropoff_lat=order.dropoff_lat,
-        dropoff_lng=order.dropoff_lng,
-    )
-
-    rider_loc = await get_rider_location(redis, order.rider_id) if order.rider_id else None
-    snapshot = build_tracking_payload(
-        order_id=order.id,
-        order_status=order.status,
-        rider_id=order.rider_id,
-        rider_lat=rider_loc.lat if rider_loc else None,
-        rider_lng=rider_loc.lng if rider_loc else None,
-        restaurant_lat=rest_lat,
-        restaurant_lng=rest_lng,
-        dropoff_lat=order.dropoff_lat,
-        dropoff_lng=order.dropoff_lng,
-    )
+    # Refreshes the Redis route cache too, so tracking self-heals after a Redis restart.
+    snapshot = await sync_order_tracking(redis, order, restaurant)
     # Step 2: Release the Postgres connection BEFORE the long-lived SSE loop starts.
     await db.close()
 

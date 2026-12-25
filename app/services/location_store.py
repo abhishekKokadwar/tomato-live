@@ -27,6 +27,17 @@ from redis.asyncio import Redis
 RIDERS_GEO_KEY = "riders:geo"
 RIDERS_LAST_SEEN_KEY = "riders:last_seen"
 
+# Find and delete in one atomic step. As two round trips, a rider who pings in between
+# would have that fresh position deleted and stay invisible until the next ping.
+_PRUNE_LUA = """
+local stale = redis.call('ZRANGEBYSCORE', KEYS[1], '-inf', ARGV[1])
+for _, rider in ipairs(stale) do
+  redis.call('ZREM', KEYS[1], rider)
+  redis.call('ZREM', KEYS[2], rider)
+end
+return stale
+"""
+
 
 @dataclass(frozen=True)
 class NearbyRider:
@@ -104,7 +115,7 @@ async def seed_rider_locations(
 
 
 async def remove_rider_locations(redis: Redis, rider_ids: list[str]) -> None:
-    """Remove specific riders from both Redis keys (used by pruning and test cleanup)."""
+    """Remove specific riders from both Redis keys (used by test cleanup)."""
     if not rider_ids:
         return
 
@@ -134,10 +145,9 @@ async def prune_offline_riders(
     now = time.time() if now_ts is None else now_ts
     cutoff = now - offline_seconds
 
-    stale_ids = await redis.zrangebyscore(RIDERS_LAST_SEEN_KEY, "-inf", f"({cutoff}")
-    if stale_ids:
-        await remove_rider_locations(redis, stale_ids)
-    return list(stale_ids)
+    return list(
+        await redis.eval(_PRUNE_LUA, 2, RIDERS_LAST_SEEN_KEY, RIDERS_GEO_KEY, f"({cutoff}")
+    )
 
 
 async def find_nearest_online_riders(

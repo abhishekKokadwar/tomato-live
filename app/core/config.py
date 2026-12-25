@@ -1,3 +1,4 @@
+from pydantic import Field
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 
@@ -35,8 +36,13 @@ class Settings(BaseSettings):
     surge_waiting_orders: int = 3
     surge_radius_multiplier: float = 2.0
     enable_dispatch_worker: bool = True
-    avg_rider_speed_kmh: float = 25.0
+    # ETA: speed on a clear road, road length vs straight line, minutes lost at each stop
+    # before yours. Rush hours come from TRAFFIC_BY_HOUR in app/services/tracking.py.
+    avg_rider_speed_kmh: float = Field(default=25.0, gt=0)
     road_distance_factor: float = 1.25
+    stop_handover_seconds: int = 120
+    traffic_enabled: bool = True
+    city_utc_offset_hours: float = 5.5
     sse_heartbeat_seconds: float = 15.0
     # Any provider with an OpenAI-style chat API works; the default is Google Gemini.
     llm_api_key: str = ""

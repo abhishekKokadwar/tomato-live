@@ -34,11 +34,12 @@ from app.models.actor import Actor
 from app.models.dispatch import DispatchJob, DispatchJobStatus, DispatchOffer, OfferStatus
 from app.models.order import Order, OrderStatus, PaymentStatus
 from app.services.location_store import get_rider_location
-from app.services.tracking import estimate_eta_seconds
+from app.services.tracking import order_eta, traffic_factor
 
 
 logger = logging.getLogger(__name__)
 
+HEAVY_TRAFFIC = 1.4  # traffic_factor() from here up is worth telling the customer about.
 LATENESS_QUESTION = re.compile(r"\b(late|delay\w*|why|long|slow|stuck)\b", re.IGNORECASE)
 
 
@@ -141,46 +142,29 @@ async def tool_get_rider_eta(
     now_ts: float,
 ) -> dict[str, Any]:
     """Tool 3: fetch real rider GPS freshness from Redis and compute live ETA."""
-    if order.rider_id is None:
-        return {
-            "rider_assigned": False,
-            "rider_online": None,
-            "eta_seconds": None,
-            "remaining_km": None,
-            "eta_target": None,
-        }
+    rider_loc = eta = None
+    if order.rider_id is not None:
+        rider_loc = await get_rider_location(
+            redis,
+            order.rider_id,
+            offline_seconds=settings.rider_offline_seconds,
+            now_ts=now_ts,
+        )
+        restaurant = await db.scalar(select(Actor).where(Actor.id == order.restaurant_id))
+        eta = await order_eta(redis, order, restaurant, rider_loc, now_ts=now_ts)
 
-    restaurant = await db.scalar(select(Actor).where(Actor.id == order.restaurant_id))
-    rider_loc = await get_rider_location(
-        redis,
-        order.rider_id,
-        offline_seconds=settings.rider_offline_seconds,
-        now_ts=now_ts,
-    )
-    if rider_loc is None:
-        return {
-            "rider_assigned": True,
-            "rider_online": False,
-            "eta_seconds": None,
-            "remaining_km": None,
-            "eta_target": None,
-        }
-
-    eta_seconds, remaining_km, eta_target = estimate_eta_seconds(
-        order_status=order.status,
-        rider_lat=rider_loc.lat,
-        rider_lng=rider_loc.lng,
-        restaurant_lat=restaurant.lat if restaurant else None,
-        restaurant_lng=restaurant.lng if restaurant else None,
-        dropoff_lat=order.dropoff_lat,
-        dropoff_lng=order.dropoff_lng,
-    )
+    other_stops = None
+    if eta is not None:
+        # A READY order's own restaurant pickup is not somebody else's stop.
+        other_stops = eta.stops_before - (eta.target == "pickup_then_dropoff")
     return {
-        "rider_assigned": True,
-        "rider_online": rider_loc.online,
-        "eta_seconds": eta_seconds,
-        "remaining_km": remaining_km,
-        "eta_target": eta_target,
+        "rider_assigned": order.rider_id is not None,
+        "rider_online": bool(rider_loc and rider_loc.online) if order.rider_id else None,
+        "eta_seconds": eta.seconds if eta else None,
+        "remaining_km": eta.remaining_km if eta else None,
+        "eta_target": eta.target if eta else None,
+        "other_stops_first": other_stops,
+        "traffic_factor": round(traffic_factor(now_ts), 2) if eta else None,
     }
 
 
@@ -282,6 +266,12 @@ def compose_grounded_answer(
         if eta_seconds is not None
         else ""
     )
+
+    # .get(): only orders with a live ETA have these.
+    if (stops := rider_info.get("other_stops_first") or 0) > 0:
+        eta_text += f" Your rider has {stops} other stop(s) to make before you."
+    if (rider_info.get("traffic_factor") or 0) >= HEAVY_TRAFFIC:
+        eta_text += " The estimate allows for the usual heavy traffic at this hour."
 
     if dispatch_info["expired_offers"] > 0:
         eta_text += (

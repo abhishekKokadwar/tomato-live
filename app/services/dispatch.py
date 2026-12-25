@@ -490,7 +490,16 @@ async def accept_offer(
     current = datetime.now(UTC) if now is None else now
 
     # Read IDs without locking so we can acquire locks in the exact global order.
-    preview = await db.scalar(select(DispatchOffer).where(DispatchOffer.id == offer_id))
+    # Only these two columns, never the whole row: SQLAlchemy would keep the object it
+    # loaded here and ignore newer values after the locks are granted, so an accept that
+    # waited behind the expiry sweep would still see a PENDING offer.
+    preview = (
+        await db.execute(
+            select(DispatchOffer.order_id, DispatchOffer.rider_id).where(
+                DispatchOffer.id == offer_id
+            )
+        )
+    ).one_or_none()
     if preview is None:
         raise AppError(
             status_code=status.HTTP_404_NOT_FOUND,

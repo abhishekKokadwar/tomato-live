@@ -35,6 +35,13 @@ class Api:
         assert resp.status_code in expect, f"{method} {path} -> {resp.status_code} {resp.text[:200]}"
         return resp.json() if "json" in resp.headers.get("content-type", "") else resp.text
 
+    async def snapshot(self, who, order):
+        headers = {"Authorization": f"Bearer {who['token']}"}
+        async with self.http.stream("GET", f"/api/orders/{order['id']}/track", headers=headers) as r:
+            async for line in r.aiter_lines():
+                if line.startswith("data: "):
+                    return json.loads(line[6:])
+
     async def actors(self, riders):
         lat, lng = random.uniform(-60, 60), random.uniform(-170, 170)
         body = {
@@ -204,8 +211,10 @@ async def check_tracking_and_support(api: Api) -> None:
     assert events[0][0] == "snapshot" and events[-1][1]["status"] == "DELIVERED"
     etas = [d["eta_seconds"] for name, d in events if name == "location"]
     assert len(etas) == 3 and etas == sorted(etas, reverse=True), f"ETA not falling: {etas}"
-    # 2 km away at 25 km/h with a 1.25 road factor, minus 0.5 km already covered: 270s.
-    assert 250 < etas[0] < 290, f"ETA not sensible: {etas}"
+    # 2 km away at 25 km/h with a 1.25 road factor, minus 0.5 km already covered: 270s on a
+    # clear road, scaled by the usual traffic at this hour.
+    traffic = next(d["traffic_factor"] for name, d in events if name == "location")
+    assert 250 < etas[0] / traffic < 290, f"ETA not sensible: {etas} at traffic x{traffic}"
 
 
 async def check_offer_timeout(api: Api) -> None:
@@ -233,6 +242,9 @@ async def check_bonus_batching(api: Api) -> None:
     offer_id = await api.offer(a, second)
     assert offer_id, "second order was not batched onto the same rider"
     assert (await api.accept(a, offer_id))["assignment_reason"] == "BATCHED"
+    one, two = [await api.snapshot(customer, order) for order in (first, second)]
+    assert two["stops_before_yours"] == one["stops_before_yours"] + 1, (one, two)
+    assert two["eta_seconds"] > one["eta_seconds"], "second ETA ignores the first stop"
 
 
 async def check_bonus_surge(api: Api) -> None:

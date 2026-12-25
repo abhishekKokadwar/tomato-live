@@ -2,6 +2,7 @@
 
 import asyncio
 import json
+import time
 import uuid
 from decimal import Decimal
 
@@ -18,77 +19,91 @@ from app.infra.redis_client import create_redis_client
 from app.main import app, lifespan
 from app.models.actor import Actor
 from app.models.order import Order, PaymentStatus
-from app.services.location_store import remove_rider_locations
+from app.services.location_store import remove_rider_locations, update_rider_location
 from app.services.tracking import (
-    estimate_eta_seconds,
     format_sse,
     haversine_km,
     order_channel,
     order_route_key,
+    plan_route,
     publish_rider_location_updates,
     rider_orders_key,
-    sync_active_order_route,
+    sync_order_tracking,
+    traffic_factor,
 )
 
 
-def test_haversine_eta_and_sse_formatting_unit() -> None:
-    """Unit test: distance, leg-aware ETA countdown, terminal None, and SSE wire format."""
+def _route(status, rest_lat, drop_lat):
+    """One cached order on the same meridian, so distances are easy to follow."""
+    return {
+        "status": status,
+        "restaurant_lat": str(rest_lat),
+        "restaurant_lng": "77.59",
+        "dropoff_lat": str(drop_lat),
+        "dropoff_lng": "77.59",
+    }
+
+
+def _ist(hour: float) -> float:
+    """A Unix timestamp that falls on this hour of the day in India."""
+    return 10 * 86400 + (hour - 5.5) * 3600
+
+
+def test_eta_falls_as_the_rider_approaches_unit(monkeypatch) -> None:
+    """Unit test: leg-aware ETA countdown, and no ETA once the order is over."""
+    monkeypatch.setattr(settings, "traffic_enabled", False)
     # ~1 degree latitude is ~111.2 km.
-    dist = haversine_km(0.0, 0.0, 1.0, 0.0)
-    assert 110.5 <= dist <= 112.0
+    assert 110.5 <= haversine_km(0.0, 0.0, 1.0, 0.0) <= 112.0
 
-    # READY: rider -> restaurant -> customer (2 legs, pickup_then_dropoff).
-    eta_ready, km_ready, target_ready = estimate_eta_seconds(
-        order_status="READY",
-        rider_lat=12.96,
-        rider_lng=77.59,
-        restaurant_lat=12.97,
-        restaurant_lng=77.59,
-        dropoff_lat=12.99,
-        dropoff_lng=77.59,
-        speed_kmh=25.0,
-        road_factor=1.25,
+    def eta(status, rider_lat):
+        routes = {"a": _route(status, 12.97, 12.99)}
+        return plan_route((rider_lat, 77.59), routes, now_ts=0.0).get("a")
+
+    # READY: rider -> restaurant -> customer, plus two minutes at the restaurant.
+    ready = eta("READY", 12.96)
+    assert (ready.target, ready.stops_before) == ("pickup_then_dropoff", 1)
+    km = haversine_km(12.96, 77.59, 12.99, 77.59) * 1.25
+    assert ready.seconds == pytest.approx(km / 25 * 3600 + 120, abs=1)
+
+    far, close = eta("PICKED_UP", 12.97), eta("PICKED_UP", 12.985)
+    assert (far.target, far.stops_before) == ("dropoff", 0)
+    assert ready.seconds > far.seconds > close.seconds > 0
+    assert eta("DELIVERED", 12.98) is None
+
+
+def test_eta_counts_the_other_stops_on_the_route_unit(monkeypatch) -> None:
+    """Unit test: a batched customer's ETA includes the stop before theirs."""
+    monkeypatch.setattr(settings, "traffic_enabled", False)
+    start = (12.97, 77.59)
+    south, north = _route("PICKED_UP", 12.97, 12.96), _route("PICKED_UP", 12.97, 12.99)
+
+    alone = plan_route(start, {"n": north}, now_ts=0.0)["n"]
+    both = plan_route(start, {"n": north, "s": south}, now_ts=0.0)
+    # South is nearer, so the rider goes there, hands over, and comes back for north.
+    assert (both["s"].stops_before, both["n"].stops_before) == (0, 1)
+    detour = 2 * haversine_km(12.97, 77.59, 12.96, 77.59) * 1.25 / 25 * 3600
+    assert both["n"].seconds == pytest.approx(alone.seconds + detour + 120, abs=1)
+
+    # Two orders from one restaurant are collected in a single stop.
+    pair = {"a": _route("READY", 12.98, 12.985), "b": _route("READY", 12.98, 12.99)}
+    planned = plan_route(start, pair, now_ts=0.0)
+    assert (planned["a"].stops_before, planned["b"].stops_before) == (1, 2)
+
+
+def test_eta_follows_the_traffic_of_the_hour_unit() -> None:
+    """Unit test: rush hour is slower than midday, night is faster, and nothing jumps."""
+    routes = {"a": _route("PICKED_UP", 12.97, 12.99)}
+    night, midday, rush = (
+        plan_route((12.97, 77.59), routes, now_ts=_ist(h))["a"].seconds for h in (3, 14, 19)
     )
-    assert target_ready == "pickup_then_dropoff"
-    assert eta_ready is not None and km_ready is not None and eta_ready > 0
+    assert night < midday < rush
+    assert rush / night == pytest.approx(1.7 / 0.8, rel=0.02)
 
-    # PICKED_UP: rider -> customer only (dropoff); ETA drops as rider moves closer.
-    eta_far, _, target_far = estimate_eta_seconds(
-        order_status="PICKED_UP",
-        rider_lat=12.97,
-        rider_lng=77.59,
-        restaurant_lat=12.97,
-        restaurant_lng=77.59,
-        dropoff_lat=12.99,
-        dropoff_lng=77.59,
-        speed_kmh=25.0,
-        road_factor=1.25,
-    )
-    eta_close, _, target_close = estimate_eta_seconds(
-        order_status="PICKED_UP",
-        rider_lat=12.985,
-        rider_lng=77.59,
-        restaurant_lat=12.97,
-        restaurant_lng=77.59,
-        dropoff_lat=12.99,
-        dropoff_lng=77.59,
-        speed_kmh=25.0,
-        road_factor=1.25,
-    )
-    assert target_far == target_close == "dropoff"
-    assert eta_ready > eta_far > eta_close > 0
+    minutes = [traffic_factor(_ist(m / 60)) for m in range(24 * 60 + 1)]
+    assert max(abs(b - a) for a, b in zip(minutes, minutes[1:])) < 0.01
 
-    # Terminal state has no ETA.
-    assert estimate_eta_seconds(
-        order_status="DELIVERED",
-        rider_lat=12.99,
-        rider_lng=77.59,
-        restaurant_lat=12.97,
-        restaurant_lng=77.59,
-        dropoff_lat=12.99,
-        dropoff_lng=77.59,
-    ) == (None, None, None)
 
+def test_sse_frame_format_unit() -> None:
     frame = format_sse("location", {"order_id": "abc", "eta_seconds": 120})
     assert frame.startswith("event: location\ndata: ")
     assert frame.endswith("\n\n")
@@ -105,26 +120,13 @@ async def test_single_rider_ping_fans_out_to_two_active_orders_live() -> None:
     sub = redis.pubsub()
 
     try:
-        await sync_active_order_route(
-            redis,
-            order_id=order_a,
-            order_status="PICKED_UP",
-            rider_id=rider_id,
-            restaurant_lat=12.97,
-            restaurant_lng=77.59,
-            dropoff_lat=12.975,  # Close dropoff.
-            dropoff_lng=77.59,
-        )
-        await sync_active_order_route(
-            redis,
-            order_id=order_b,
-            order_status="PICKED_UP",
-            rider_id=rider_id,
-            restaurant_lat=12.97,
-            restaurant_lng=77.59,
-            dropoff_lat=13.02,  # Much farther dropoff.
-            dropoff_lng=77.59,
-        )
+        restaurant = Actor(lat=12.97, lng=77.59)
+        for oid, dropoff_lat in ((order_a, 12.975), (order_b, 13.02)):  # Close and far.
+            order = Order(
+                id=oid, status="PICKED_UP", rider_id=rider_id,
+                dropoff_lat=dropoff_lat, dropoff_lng=77.59,
+            )
+            await sync_order_tracking(redis, order, restaurant)
 
         await sub.subscribe(order_channel(order_a), order_channel(order_b))
         count = await publish_rider_location_updates(
@@ -146,9 +148,24 @@ async def test_single_rider_ping_fans_out_to_two_active_orders_live() -> None:
 
         assert set(received.keys()) == {str(order_a), str(order_b)}
         assert received[str(order_a)]["eta_seconds"] < received[str(order_b)]["eta_seconds"]
+        assert received[str(order_b)]["stops_before_yours"] == 1
+
+        # Opening the page must show the same ETA the live stream shows.
+        await update_rider_location(redis, rider_id=rider_id, lat=12.97, lng=77.59)
+        snapshot = await sync_order_tracking(redis, order, restaurant)
+        assert snapshot["eta_seconds"] == pytest.approx(
+            received[str(order_b)]["eta_seconds"], abs=5
+        )
+
+        # A rider silent for over a minute has no trustworthy ETA.
+        await update_rider_location(
+            redis, rider_id=rider_id, lat=12.97, lng=77.59, now_ts=time.time() - 61
+        )
+        assert (await sync_order_tracking(redis, order, restaurant))["eta_seconds"] is None
     finally:
         await sub.unsubscribe(order_channel(order_a), order_channel(order_b))
         await sub.aclose()
+        await remove_rider_locations(redis, [str(rider_id)])
         await redis.delete(
             order_route_key(order_a),
             order_route_key(order_b),
