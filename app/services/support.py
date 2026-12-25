@@ -15,6 +15,7 @@ Optional LLM phrasing:
     clear deterministic answer built directly from the tool outputs.
 """
 
+import re
 from datetime import UTC, datetime
 from typing import Any
 from uuid import UUID
@@ -29,10 +30,13 @@ from app.core.config import settings
 from app.core.errors import AppError
 from app.core.security import ActorContext, ActorRole
 from app.models.actor import Actor
-from app.models.dispatch import DispatchJob, DispatchOffer, OfferStatus
+from app.models.dispatch import DispatchJob, DispatchJobStatus, DispatchOffer, OfferStatus
 from app.models.order import Order, OrderStatus, PaymentStatus
 from app.services.location_store import get_rider_location
 from app.services.tracking import estimate_eta_seconds
+
+
+LATENESS_QUESTION = re.compile(r"\b(late|delay\w*|why|long|slow|stuck)\b", re.IGNORECASE)
 
 
 async def _resolve_order_for_actor(
@@ -193,6 +197,7 @@ def tool_classify_delay_reason(
         - KITCHEN_PREP_DELAY: accepted, still being prepared past threshold.
         - OFFER_TIMED_OUT: READY, no rider yet, at least one offer expired.
         - WAITING_RIDER_RESPONSE: READY, currently waiting on a pending offer.
+        - DISPATCH_EXHAUSTED: READY, automatic dispatch gave up, ops must requeue.
         - NO_RIDER_AVAILABLE: READY, no rider offered yet or none free in radius.
         - RIDER_SIGNAL_LOST: rider assigned/picked up, no GPS ping in > 60s.
         - RIDER_EN_ROUTE_TO_PICKUP / RIDER_EN_ROUTE_TO_DROPOFF: normal delivery leg.
@@ -232,8 +237,13 @@ def tool_classify_delay_reason(
             "is_delayed": mins_in_state >= prep_limit,
         }
 
+    # Paid orders already on the move are late once the whole journey runs too long.
+    running_late = order_info.get("age_minutes", 0) >= settings.support_total_delay_minutes
+
     if order_status == OrderStatus.READY.value:
         if not rider_info["rider_assigned"]:
+            if dispatch_info["job_status"] == DispatchJobStatus.EXHAUSTED.value:
+                return {"delay_reason": "DISPATCH_EXHAUSTED", "is_delayed": True}
             if dispatch_info["pending_offers"] > 0:
                 return {"delay_reason": "WAITING_RIDER_RESPONSE", "is_delayed": False}
             if dispatch_info["expired_offers"] > 0:
@@ -241,12 +251,12 @@ def tool_classify_delay_reason(
             return {"delay_reason": "NO_RIDER_AVAILABLE", "is_delayed": True}
         if rider_info["rider_online"] is False:
             return {"delay_reason": "RIDER_SIGNAL_LOST", "is_delayed": True}
-        return {"delay_reason": "RIDER_EN_ROUTE_TO_PICKUP", "is_delayed": False}
+        return {"delay_reason": "RIDER_EN_ROUTE_TO_PICKUP", "is_delayed": running_late}
 
     if order_status == OrderStatus.PICKED_UP.value:
         if rider_info["rider_online"] is False:
             return {"delay_reason": "RIDER_SIGNAL_LOST", "is_delayed": True}
-        return {"delay_reason": "RIDER_EN_ROUTE_TO_DROPOFF", "is_delayed": False}
+        return {"delay_reason": "RIDER_EN_ROUTE_TO_DROPOFF", "is_delayed": running_late}
 
     return {"delay_reason": "UNKNOWN", "is_delayed": False}
 
@@ -269,6 +279,12 @@ def compose_grounded_answer(
         if eta_seconds is not None
         else ""
     )
+
+    if dispatch_info["expired_offers"] > 0:
+        eta_text += (
+            f" Finding a rider took longer than usual:"
+            f" {dispatch_info['expired_offers']} earlier offer(s) timed out."
+        )
 
     messages = {
         "PAYMENT_PENDING": (
@@ -296,6 +312,11 @@ def compose_grounded_answer(
         "OFFER_TIMED_OUT": (
             f"Order {order_id} is {status_val} and delayed because no rider accepted yet. "
             f"{dispatch_info['expired_offers']} offer(s) timed out and dispatch is retrying."
+        ),
+        "DISPATCH_EXHAUSTED": (
+            f"Order {order_id} is {status_val} and delayed: no rider accepted it in time "
+            f"({dispatch_info['expired_offers']} offer(s) timed out), automatic dispatch has "
+            f"stopped, and our operations team needs to reassign it."
         ),
         "NO_RIDER_AVAILABLE": (
             f"Order {order_id} is {status_val} and waiting for dispatch: no free online rider "
@@ -359,7 +380,9 @@ async def _try_llm_answer(
     except Exception:
         return None
 
-    if not content or real_status not in content:
+    # Statuses are upper-case codes, so "will be delivered soon" is still allowed.
+    invented = any(s.value in content for s in OrderStatus if s.value != real_status)
+    if real_status not in content or invented:
         return None
     return content
 
@@ -408,6 +431,8 @@ async def ask_support(
             rider_info=rider_info,
             delay_info=delay_info,
         )
+        if not delay_info["is_delayed"] and LATENESS_QUESTION.search(question):
+            answer += " It is not currently flagged as delayed."
         grounded_by = "deterministic_tools"
 
     return {

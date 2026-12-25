@@ -1,8 +1,12 @@
 from pydantic import BaseModel, Field
 
+# Redis GEO (Web Mercator) rejects latitudes beyond this. Accepting 90 would make
+# GEOSEARCH fail for that restaurant's order and jam the dispatch queue behind it.
+MAX_LAT = 85.05112878
+
 
 class LatLng(BaseModel):
-    lat: float = Field(ge=-90, le=90)
+    lat: float = Field(ge=-MAX_LAT, le=MAX_LAT)
     lng: float = Field(ge=-180, le=180)
 
 

@@ -2,7 +2,8 @@
 
 Key engineering ideas in this file:
 - Totals are calculated server-side with Decimal (NUMERIC(10, 2) in Postgres) so
-  clients cannot tamper with prices and binary float rounding drift cannot occur.
+  binary float rounding drift cannot occur. Item prices still come from the client
+  because there is no menu catalog yet (see README limitations).
 - Order creation is idempotent per (customer_id, idempotency_key) and protected by
   a PostgreSQL UNIQUE constraint plus a SHA-256 hash of the request payload.
 - Reads check ownership so one customer cannot read another customer's order.
@@ -27,6 +28,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.config import settings
 from app.core.errors import AppError
+from app.core.rate_limit import limit_by_actor
 from app.core.security import ActorContext, ActorRole, get_current_actor, require_roles
 from app.infra.db import get_db
 from app.infra.redis_client import get_redis
@@ -52,6 +54,8 @@ from app.services.tracking import (
 )
 
 router = APIRouter(prefix="/api/orders", tags=["orders"])
+
+MAX_ORDER_TOTAL = Decimal("99999999.99")  # What NUMERIC(10, 2) can hold.
 
 
 def _to_order_out(order: Order) -> OrderOut:
@@ -166,7 +170,12 @@ async def _get_by_idempotency_key(
     return result.scalar_one_or_none()
 
 
-@router.post("", response_model=OrderOut, status_code=status.HTTP_201_CREATED)
+@router.post(
+    "",
+    response_model=OrderOut,
+    status_code=status.HTTP_201_CREATED,
+    dependencies=[Depends(limit_by_actor("orders", "rate_limit_orders_per_minute"))],
+)
 async def create_order(
     payload: CreateOrderRequest,
     response: Response,
@@ -231,6 +240,12 @@ async def create_order(
         dropoff_lng = customer.lng
 
     total, serialized_items = _compute_total_and_items(payload)
+    if total > MAX_ORDER_TOTAL:
+        raise AppError(
+            status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+            code="VALIDATION_ERROR",
+            message=f"Order total must not exceed {MAX_ORDER_TOTAL}",
+        )
     request_hash = _compute_request_hash(
         payload.restaurant_id,
         serialized_items,
@@ -354,6 +369,14 @@ async def update_order_status(
         is_assigned_rider=(order.rider_id is not None and current.id == order.rider_id),
     )
 
+    if payload.status == OrderStatus.PICKED_UP and order.rider_id is None:
+        # Only an admin can get here. Allowing it would strand the pending offer's slot.
+        raise AppError(
+            status_code=status.HTTP_409_CONFLICT,
+            code="NO_RIDER_ASSIGNED",
+            message="Order cannot be picked up before a rider accepts it",
+        )
+
     now = datetime.now(UTC)
     order.status = payload.status.value
     order.updated_at = now
@@ -456,6 +479,9 @@ async def track_order(
     pubsub = redis.pubsub()
     channel = order_channel(order.id)
     await pubsub.subscribe(channel)
+    # Re-read now that we are subscribed: a change since the first read was published
+    # before we were listening, so this is the only way to see it.
+    await db.refresh(order)
 
     # Refresh Redis route cache so tracking self-heals even after a Redis restart.
     await sync_active_order_route(

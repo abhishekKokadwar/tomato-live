@@ -1,19 +1,27 @@
 """AI support and ops delay classification endpoints (M7)."""
 
-from fastapi import APIRouter, Depends
+from uuid import UUID
+
+from fastapi import APIRouter, Depends, status
 from redis.asyncio import Redis
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.core.rate_limit import limit_by_actor
 from app.core.security import ActorContext, ActorRole, get_current_actor, require_roles
 from app.infra.db import get_db
 from app.infra.redis_client import get_redis
 from app.schemas.support import OpsDelaysResponse, SupportAskRequest, SupportAskResponse
+from app.services.dispatch import requeue_exhausted_job
 from app.services.support import ask_support, list_ops_delays
 
 router = APIRouter(prefix="/api/support", tags=["support"])
 
 
-@router.post("/ask", response_model=SupportAskResponse)
+@router.post(
+    "/ask",
+    response_model=SupportAskResponse,
+    dependencies=[Depends(limit_by_actor("support", "rate_limit_support_per_minute"))],
+)
 async def support_ask(
     payload: SupportAskRequest,
     current: ActorContext = Depends(get_current_actor),
@@ -45,3 +53,13 @@ async def ops_delays(
     """Return active orders grouped by real delay reason (admin only)."""
     result = await list_ops_delays(db, redis)
     return OpsDelaysResponse(**result)
+
+
+@router.post("/ops/orders/{order_id}/redispatch", status_code=status.HTTP_204_NO_CONTENT)
+async def ops_redispatch(
+    order_id: UUID,
+    _: ActorContext = Depends(require_roles(ActorRole.ADMIN)),
+    db: AsyncSession = Depends(get_db),
+) -> None:
+    """Requeue an order whose automatic dispatch gave up (admin only)."""
+    await requeue_exhausted_job(db, order_id)

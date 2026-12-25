@@ -26,6 +26,14 @@ class Settings(BaseSettings):
     offer_timeout_seconds: int = 30
     dispatch_poll_interval_seconds: float = 0.25
     dispatch_retry_delay_seconds: float = 2.0
+    dispatch_concurrency: int = 4
+    # Stop auto-dispatching an order nobody took after this long; ops can requeue it.
+    dispatch_max_age_minutes: int = 10
+    # Batching: same restaurant, not picked up yet, dropoffs at most this far apart.
+    batch_max_dropoff_gap_km: float = 2.0
+    # Surge: this many orders waiting at one restaurant widens its search radius.
+    surge_waiting_orders: int = 3
+    surge_radius_multiplier: float = 2.0
     enable_dispatch_worker: bool = True
     avg_rider_speed_kmh: float = 25.0
     road_distance_factor: float = 1.25
@@ -34,6 +42,12 @@ class Settings(BaseSettings):
     openai_model: str = "gpt-4o-mini"
     support_accept_delay_minutes: int = 5
     support_prep_delay_minutes: int = 15
+    support_total_delay_minutes: int = 45
+    rate_limit_enabled: bool = True
+    rate_limit_auth_per_minute: int = 30
+    rate_limit_orders_per_minute: int = 600
+    rate_limit_location_per_minute: int = 600
+    rate_limit_support_per_minute: int = 60
 
     def validate_for_env(self) -> None:
         if self.app_env.lower() == "production":

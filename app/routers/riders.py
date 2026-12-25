@@ -9,6 +9,7 @@ from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.errors import AppError
+from app.core.rate_limit import limit_by_actor
 from app.core.security import ActorContext, ActorRole, require_roles
 from app.infra.db import get_db
 from app.infra.redis_client import get_redis
@@ -44,7 +45,11 @@ def _ensure_rider_access(current: ActorContext, rider_id: UUID) -> None:
         )
 
 
-@router.post("/{rider_id}/location", response_model=RiderLocationOut)
+@router.post(
+    "/{rider_id}/location",
+    response_model=RiderLocationOut,
+    dependencies=[Depends(limit_by_actor("location", "rate_limit_location_per_minute"))],
+)
 async def post_rider_location(
     rider_id: UUID,
     payload: RiderLocationIn,
@@ -171,4 +176,5 @@ async def accept_rider_offer(
         order_id=str(offer.order_id),
         rider_id=str(offer.rider_id),
         status=offer.status,
+        assignment_reason=offer.assignment_reason,
     )

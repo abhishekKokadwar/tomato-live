@@ -8,6 +8,34 @@ Tomato Live is a FastAPI, PostgreSQL, and Redis backend for order dispatch and l
 
 Interactive API docs are served at `/docs` once the server is running.
 
+## Feature status
+
+| Requirement | Status | Where |
+| --- | --- | --- |
+| M1 Auth, roles, validation, one error format | Done | `app/core/`, `app/routers/auth.py` |
+| M2 Order state machine, idempotent creation | Done | `app/services/order_state.py`, `app/routers/orders.py` |
+| M3 Rider locations, 60s offline cutoff | Done | `app/services/location_store.py` |
+| M4 Dispatch, 30s offers, safe in parallel | Done | `app/services/dispatch.py`, `app/workers/` |
+| M5 Live tracking (SSE) with ETA | Done | `app/services/tracking.py` |
+| M6 Signed, idempotent payment webhook | Done | `app/routers/payments.py` |
+| M7 Grounded support answers, delay reasons | Done (LLM phrasing needs `OPENAI_API_KEY`) | `app/services/support.py` |
+| G1 Dispatch race tests | Done | `tests/test_m5_dispatch.py`, `tests/test_m8_hardening.py` |
+| G2 Simulator | Done | `scripts/simulate.py` |
+| Bonus: batching, surge-aware dispatch, rate limiting | Done | see [Bonus features](#8-bonus-features) |
+
+## Test logins
+
+`POST /api/auth/login` with password `tomato-demo-2026`:
+
+| Role | Email |
+| --- | --- |
+| Customer | `customer@demo.tomato.example.com` |
+| Restaurant | `restaurant@demo.tomato.example.com` |
+| Rider | `rider@demo.tomato.example.com` |
+| Admin | `admin@demo.tomato.example.com` |
+
+These are public on purpose, for a demo deployment with no real data. `python -m scripts.seed_demo` creates them. In `/docs`, paste the returned `token` into **Authorize**.
+
 ---
 
 ## Why this is hard
@@ -89,6 +117,11 @@ Accepting at second 31 marks the offer `EXPIRED`, releases the reserved slot imm
 ### 7. Grounded AI support and ops delay classification
 `POST /api/support/ask` runs four real tools before composing any answer: `get_order_status`, `get_dispatch_history`, `get_rider_eta`, and `classify_delay_reason`. Ownership is enforced inside the tool layer (`403`) before any order data enters an answer or prompt. Responses include the full `tool_calls` trace and deterministic ops labels such as `PAYMENT_PENDING`, `OFFER_TIMED_OUT`, `NO_RIDER_AVAILABLE`, `KITCHEN_PREP_DELAY`, and `RIDER_SIGNAL_LOST`. When `OPENAI_API_KEY` is set, the LLM only phrases verified tool JSONs and falls back to the deterministic answer if the call fails or drops the real status. Admins also get `GET /api/support/ops/delays`.
 
+### 8. Bonus features
+- **Batching:** a rider already heading to the same restaurant, whose other dropoff is within 2 km, is preferred over a slightly closer rider. The accept response shows `"assignment_reason": "BATCHED"`.
+- **Surge-aware assignment:** when nobody within 5 km is free and 3 or more orders are waiting at that restaurant, the search radius doubles (`"SURGE"`).
+- **Rate limiting:** Redis counters shared by all processes. Login and signup are limited per IP (30/min); orders, location pings, and support questions per account. Excess calls get `429 RATE_LIMITED` with `Retry-After`.
+
 ---
 
 ## API Reference
@@ -110,6 +143,7 @@ Accepting at second 31 marks the offer `EXPIRED`, releases the reserved slot imm
 | `POST` | `/api/riders/:id/offers/:offerId/accept` | Owning `rider` / `admin` | Accepts offer within 30s (`409 OFFER_EXPIRED` after timeout) |
 | `POST` | `/api/support/ask` | Participant / `admin` | Grounded order Q&A with tool traces and `delay_reason` |
 | `GET` | `/api/support/ops/delays` | `admin` | Active orders grouped by delay reason |
+| `POST` | `/api/support/ops/orders/:id/redispatch` | `admin` | Requeues an order whose dispatch gave up after 10 minutes |
 
 ---
 
@@ -125,9 +159,11 @@ app/
 ├── services/              # Pure domain & infra logic (state, HMAC, geo, dispatch, ETA, support)
 ├── routers/               # Thin HTTP endpoints
 └── workers/               # Standalone or in-process dispatch worker loop
-alembic/versions/          # Migrations 0001 through 0004
-tests/                     # Unit and live Docker integration tests (35 total)
-ARCHITECTURE.md            # Decisions, alternatives, and failure cases
+alembic/versions/          # Migrations 0001 through 0005
+tests/                     # Unit and live Docker integration tests (45 total)
+scripts/                   # Load simulator, live contract check, demo logins
+Dockerfile, docker-compose.prod.yml   # Production stack
+ARCHITECTURE.md            # Diagram, data model, trade-offs, failure cases
 ```
 
 ---
@@ -171,16 +207,43 @@ uv run python -m app.workers.dispatch_worker
 
 ---
 
+## Deployment
+
+One Linux host with Docker runs everything: Caddy (automatic HTTPS), the API with its dispatch workers, PostgreSQL, and Redis. Point a domain at the host, open ports 80 and 443, then:
+
+```bash
+git clone https://github.com/abhishekKokadwar/tomato-live.git && cd tomato-live
+cat > .env <<EOF
+SITE_ADDRESS=your-domain.example.com
+POSTGRES_PASSWORD=$(openssl rand -hex 24)
+JWT_SECRET=$(openssl rand -hex 32)
+PAYMENT_WEBHOOK_SECRET=<webhook secret>
+ENABLE_EVAL_HOOKS=true
+EOF
+docker compose -f docker-compose.prod.yml up -d --build --wait
+docker compose -f docker-compose.prod.yml exec api python -m scripts.seed_demo
+```
+
+Migrations run on start, and containers restart after a reboot. `ENABLE_EVAL_HOOKS` lets anyone create test actors, so leave it off outside an evaluation.
+
+Verify a deployment from anywhere (about 40 seconds, covers the contract and every bonus feature):
+
+```bash
+uv run python scripts/check_live.py --base-url https://your-domain.example.com --webhook-secret <webhook secret>
+```
+
+---
+
 ## Tests
 
 ```powershell
 uv run pytest -v
 ```
 
-Latest verified run against Docker PostgreSQL 16 (`localhost:5433`) and Redis 7 (`localhost:6379`) with migrations `0001` through `0004`:
+Latest verified run against Docker PostgreSQL 16 (`localhost:5433`) and Redis 7 (`localhost:6379`) with migrations `0001` through `0005`:
 
 ```text
-35 passed in 7.82s
+45 passed
 ```
 
 Coverage includes:
@@ -191,6 +254,7 @@ Coverage includes:
 - Redis GEO nearest ordering, radius filtering, 60s offline pruning and recovery
 - Dispatch `READY -> offer -> accept -> DELIVERED`, accept at second 31 releasing slot immediately, 2-worker parallel race (10 orders, 4 riders x capacity 2 -> exact 8 offers, 0 double offers, 2 still waiting), cancel in `READY` releasing slot
 - Haversine ETA math, 2-order single-ping fan-out, live SSE `snapshot -> location -> DELIVERED` stream close
+- Batching and surge preference, dispatch give-up and requeue, status change during SSE connect, `429` limits, inputs PostgreSQL or Redis cannot store
 - Grounded AI support tool traces, cross-customer `403`, `OFFER_TIMED_OUT`, `RIDER_SIGNAL_LOST`, LLM hallucination fallback, and admin `/api/support/ops/delays`
 
 ### Running the load simulator (G2)
@@ -200,36 +264,38 @@ Coverage includes:
 uv run python scripts/simulate.py --riders 100 --orders 300 --spread-seconds 20 --timeout-seconds 120 --webhook-secret whsec_sim_local_test
 ```
 
-Measured run against one local `uvicorn` process + Docker Postgres 16 + Redis 7:
+Measured on the production stack (`docker-compose.prod.yml`) on a laptop with 2 CPUs given to Docker, with the simulator sharing them. All 300 orders turn `READY` within about 20 seconds, which is six times the pace of 300 in 2 minutes:
 
 ```text
-Elapsed:                 141.41s
-Orders created / ready:  300 / 300
-Orders picked / deliv:   300 / 300
+Elapsed:                 30.01s
 Final API statuses:      {'DELIVERED': 300}
-Location pings sent:     1232
-Offer accepts (200/409): 300 / 8
-Avg / Max READY->accept: 35.86s / 61.75s
-Peak rider load seen:    2 (limit=2)
+Avg / Max READY->accept: 2.53s / 5.57s
 Double assignments:      0
 Over-capacity events:    0
 Errors:                  0
 Result:                  PASS
 ```
 
-All 8 `409` responses were post-timeout accepts handled cleanly: the reserved slots were released and the orders were re-offered until all 300 delivered.
+Of the 2.53s, orders wait 0.91s on average for an offer (p95 2.40s); the rest is simulated riders polling. Running the API directly on Windows against Docker Desktop is far slower and can drop connections, because of Docker Desktop's port forwarding. Use the containers for load tests.
 
 ---
 
 ## Limitations and Honest Caveats
 
-- **Not yet built:** Deployment config (`Dockerfile` / hosted environment) and bonus features (2-order route batching, surge-aware dispatch, rate limiting).
-- **Single-process dispatch contention under polling load:** In the 100-rider / 300-order local run above, `Avg READY->accept` reached `35.86s` because one `uvicorn` process shared its event loop and default SQLAlchemy pool (`pool_size=5, max_overflow=10`) with 100 riders continuously polling `GET /api/riders/:id/offers` plus the in-process dispatch worker. Running the worker standalone (`ENABLE_DISPATCH_WORKER=false` on API + `python -m app.workers.dispatch_worker`), sizing the DB pool, and using push notifications instead of polling would reduce that latency sharply.
 - **No menu price catalog:** `POST /api/orders` verifies the restaurant exists and computes `total` server-side with `Decimal`, but item `unit_price` currently comes from the request payload rather than a server-side menu table.
-- **ETA is geometric, not traffic-aware:** Haversine distance times `1.25` at `25 km/h` ignores live traffic, road closures, and restaurant prep time.
+- **ETA is geometric, not traffic-aware:** Haversine distance times `1.25` at `25 km/h` ignores live traffic, road closures, and restaurant prep time. For a batched pair, the second customer's ETA does not include the stop at the first.
 - **Inline Redis pruning:** `find_nearest_online_riders()` prunes stale riders on each lookup; at 100k+ riders, pruning should move to a periodic background job and Redis should shard by city.
 - **SSE Pub/Sub connections:** Each active SSE watcher currently opens one Redis Pub/Sub subscription; very high concurrency should share one subscription per order inside each API worker.
-- **Dispatch retries have no dead-letter cap:** Once every online rider has expired an offer for an order, dispatch loops back to retry those riders until someone accepts or the order is cancelled.
-- **LLM status guard is substring-based:** `_try_llm_answer()` rejects replies missing the exact current status, which could miss a contradictory sentence mentioning both the real status and a wrong status.
+- **Single host:** the live deployment has no failover, and its database is not backed up. Managed PostgreSQL and Redis are the next step.
+- **LLM guard covers statuses only:** a reply that omits the real status or names another one is replaced by the deterministic answer. A wrong number in otherwise correct text would not be caught.
 - **Minimal observability:** `/health` and worker exception logging are present; structured JSON logs, request IDs, Prometheus metrics, and tracing are not yet added.
 - **Login timing nuance:** Login returns an identical `401` message for unknown emails and wrong passwords, though Argon2 verification only runs when the email exists.
+
+---
+
+## AI usage log
+
+| Date | Tool | Used for | How it was checked |
+| --- | --- | --- | --- |
+| 22 Dec 2026 | To be added by the author | First three commits | To be added by the author |
+| 25 Dec 2026 | Claude Code (Claude Opus 5.6) | Reviewed the code against the brief. Wrote the batching, surge, and rate limiting features, the dispatch concurrency change, the edge-case fixes, their tests, `scripts/check_live.py`, the container setup, and these docs | 45 tests; the new tests were confirmed to fail with the fixes removed; load simulator before and after; full contract check on the production stack |

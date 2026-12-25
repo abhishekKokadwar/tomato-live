@@ -67,7 +67,7 @@ def decode_access_token(token: str) -> ActorContext:
     return ActorContext(id=actor_id, role=role)
 
 
-def get_current_actor(
+async def get_current_actor(
     credentials: HTTPAuthorizationCredentials | None = Depends(bearer_scheme),
 ) -> ActorContext:
     if credentials is None or credentials.scheme.lower() != "bearer":
@@ -82,7 +82,7 @@ def get_current_actor(
 def require_roles(*allowed_roles: ActorRole):
     allowed = set(allowed_roles)
 
-    def dependency(actor: ActorContext = Depends(get_current_actor)) -> ActorContext:
+    async def dependency(actor: ActorContext = Depends(get_current_actor)) -> ActorContext:
         if actor.role not in allowed:
             raise AppError(
                 status_code=status.HTTP_403_FORBIDDEN,

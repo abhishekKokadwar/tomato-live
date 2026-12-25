@@ -46,7 +46,8 @@ jobs:
             tests/test_m5_dispatch.py::test_offers_endpoint_blocks_cross_rider_and_wrong_role_unit \
             tests/test_m6_tracking.py::test_haversine_eta_and_sse_formatting_unit \
             tests/test_m7_support.py::test_delay_classifier_and_answer_composer_unit \
-            tests/test_m7_support.py::test_llm_guard_rejects_hallucinated_status_unit
+            tests/test_m7_support.py::test_llm_guard_rejects_hallucinated_status_unit \
+            tests/test_m8_hardening.py::test_llm_reply_naming_two_statuses_is_rejected_unit
 
   integration:
     name: Integration tests and migrations
@@ -181,3 +182,19 @@ jobs:
             --spread-seconds 5 \
             --timeout-seconds 60 \
             --webhook-secret whsec_ci_e2e_test
+
+          uv run python -m scripts.seed_demo
+          uv run python scripts/check_live.py \
+            --base-url http://127.0.0.1:8000 \
+            --webhook-secret whsec_ci_e2e_test
+
+  image:
+    name: Production image builds
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Build
+        run: docker build .

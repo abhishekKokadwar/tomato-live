@@ -3,6 +3,8 @@ from uuid import UUID
 
 from pydantic import BaseModel, EmailStr, Field, field_validator, model_validator
 
+from app.schemas.eval import MAX_LAT
+
 PublicRole = Literal["customer", "restaurant", "rider"]
 
 
@@ -12,7 +14,7 @@ class RegisterRequest(BaseModel):
     password: str = Field(min_length=8, max_length=128)
     role: PublicRole
     capacity: int = Field(default=1, ge=1, le=10)
-    lat: float | None = Field(default=None, ge=-90, le=90)
+    lat: float | None = Field(default=None, ge=-MAX_LAT, le=MAX_LAT)
     lng: float | None = Field(default=None, ge=-180, le=180)
 
     @field_validator("email")
@@ -24,7 +26,7 @@ class RegisterRequest(BaseModel):
     @classmethod
     def strip_name(cls, value: str) -> str:
         cleaned = value.strip()
-        if not cleaned:
+        if not cleaned or "\x00" in cleaned:
             raise ValueError("name must not be blank")
         return cleaned
 

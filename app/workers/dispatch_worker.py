@@ -36,7 +36,11 @@ async def run_dispatch_loop(
 
     while stop_event is None or not stop_event.is_set():
         try:
-            await run_dispatch_tick(session_factory, redis)
+            # Dispatching is mostly waiting on Postgres, so several orders go at once.
+            # SKIP LOCKED keeps these tasks apart just as it does separate processes.
+            async with asyncio.TaskGroup() as group:
+                for _ in range(settings.dispatch_concurrency):
+                    group.create_task(run_dispatch_tick(session_factory, redis))
         except asyncio.CancelledError:
             raise
         except Exception:

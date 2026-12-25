@@ -24,15 +24,24 @@ from uuid import UUID
 
 from fastapi import status
 from redis.asyncio import Redis
-from sqlalchemy import select
+from sqlalchemy import cast, func, select
+from sqlalchemy.dialects.postgresql import ARRAY
+from sqlalchemy.dialects.postgresql import UUID as PG_UUID
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from app.core.config import settings
 from app.core.errors import AppError
 from app.models.actor import Actor
-from app.models.dispatch import DispatchJob, DispatchJobStatus, DispatchOffer, OfferStatus
+from app.models.dispatch import (
+    AssignmentReason,
+    DispatchJob,
+    DispatchJobStatus,
+    DispatchOffer,
+    OfferStatus,
+)
 from app.models.order import Order, OrderStatus
 from app.services.location_store import find_nearest_online_riders
+from app.services.tracking import haversine_km
 
 
 def _release_one_slot(rider: Actor | None) -> None:
@@ -106,6 +115,7 @@ async def handle_order_terminal_transition(
     if job is not None and job.status in (
         DispatchJobStatus.PENDING.value,
         DispatchJobStatus.WAITING_OFFER.value,
+        DispatchJobStatus.EXHAUSTED.value,
     ):
         job.status = DispatchJobStatus.CANCELLED.value
         job.updated_at = current
@@ -210,6 +220,107 @@ async def expire_one_overdue_offer(
         return True
 
 
+async def _claim_best_rider(
+    db: AsyncSession,
+    redis: Redis,
+    order: Order,
+    pickup_lat: float,
+    pickup_lng: float,
+    radius_km: float,
+    offline_seconds: int,
+    now: datetime,
+) -> tuple[Actor | None, AssignmentReason]:
+    """Lock and return the best online rider with a free slot, or (None, NEAREST).
+
+    Preference order:
+    1. Riders not yet offered this order, so a timeout moves on to someone new.
+    2. Batching: riders already heading to this restaurant for a nearby dropoff.
+    3. Distance to the restaurant.
+
+    Everything is one query. Checking riders one at a time costs a round trip per busy
+    rider, which gets slowest exactly when most riders are full.
+    """
+    nearby = await find_nearest_online_riders(
+        redis,
+        lat=pickup_lat,
+        lng=pickup_lng,
+        radius_km=radius_km,
+        limit=500,
+        offline_seconds=offline_seconds,
+        now_ts=now.timestamp(),
+    )
+    if not nearby:
+        return None, AssignmentReason.NEAREST
+    nearby_ids = [r.rider_id for r in nearby]
+
+    tried = set(
+        await db.scalars(select(DispatchOffer.rider_id).where(DispatchOffer.order_id == order.id))
+    )
+    same_pickup = await db.execute(
+        select(Order.rider_id, Order.dropoff_lat, Order.dropoff_lng).where(
+            Order.restaurant_id == order.restaurant_id,
+            Order.status == OrderStatus.READY.value,
+            Order.rider_id.in_(nearby_ids),
+        )
+    )
+    batchable = {
+        rider_id
+        for rider_id, lat, lng in same_pickup
+        if haversine_km(lat, lng, order.dropoff_lat, order.dropoff_lng)
+        <= settings.batch_max_dropoff_gap_km
+    }
+
+    # sorted() is stable, so riders that tie keep Redis' nearest-first order.
+    ranked = sorted(nearby_ids, key=lambda rid: (rid in tried, rid not in batchable))
+    # Postgres re-checks active_load < capacity after taking the row lock, so a rider who
+    # filled up a moment ago is skipped. SKIP LOCKED passes over riders held elsewhere.
+    rider = await db.scalar(
+        select(Actor)
+        .where(
+            Actor.id.in_(ranked),
+            Actor.role == "rider",
+            Actor.active_load < Actor.capacity,
+        )
+        .order_by(func.array_position(cast(ranked, ARRAY(PG_UUID(as_uuid=True))), Actor.id))
+        .limit(1)
+        .with_for_update(skip_locked=True)
+    )
+    if rider is not None and rider.id in batchable:
+        return rider, AssignmentReason.BATCHED
+    return rider, AssignmentReason.NEAREST
+
+
+async def _is_surging(db: AsyncSession, restaurant_id: UUID) -> bool:
+    """True when enough of this restaurant's orders are waiting for a rider."""
+    waiting = await db.scalar(
+        select(func.count())
+        .select_from(DispatchJob)
+        .join(Order, Order.id == DispatchJob.order_id)
+        .where(
+            DispatchJob.status == DispatchJobStatus.PENDING.value,
+            Order.restaurant_id == restaurant_id,
+        )
+    )
+    return (waiting or 0) >= settings.surge_waiting_orders
+
+
+async def requeue_exhausted_job(db: AsyncSession, order_id: UUID) -> None:
+    """Put a parked order back in the dispatch queue with a fresh deadline (ops action)."""
+    job = await db.scalar(
+        select(DispatchJob).where(DispatchJob.order_id == order_id).with_for_update()
+    )
+    if job is None or job.status != DispatchJobStatus.EXHAUSTED.value:
+        raise AppError(
+            status_code=status.HTTP_409_CONFLICT,
+            code="NOT_EXHAUSTED",
+            message="Only orders whose dispatch gave up can be requeued",
+        )
+    now = datetime.now(UTC)
+    job.status = DispatchJobStatus.PENDING.value
+    job.created_at = job.next_run_at = job.updated_at = now
+    await db.commit()
+
+
 async def dispatch_one_pending_job(
     session_factory: async_sessionmaker[AsyncSession],
     redis: Redis,
@@ -261,63 +372,54 @@ async def dispatch_one_pending_job(
             await db.commit()
             return True
 
+        if current - job.created_at > timedelta(minutes=settings.dispatch_max_age_minutes):
+            # Park it so one abandoned order cannot keep taking riders from fresh ones.
+            job.status = DispatchJobStatus.EXHAUSTED.value
+            job.updated_at = current
+            await db.commit()
+            return True
+
         # Look up the restaurant's coordinates (fallback to dropoff if missing).
         restaurant = await db.scalar(select(Actor).where(Actor.id == order.restaurant_id))
         pickup_lat = restaurant.lat if (restaurant and restaurant.lat is not None) else order.dropoff_lat
         pickup_lng = restaurant.lng if (restaurant and restaurant.lng is not None) else order.dropoff_lng
 
-        # Step 3: Ask Redis GEO for the closest online riders within the radius.
-        candidates = await find_nearest_online_riders(
-            redis,
-            lat=pickup_lat,
-            lng=pickup_lng,
-            radius_km=search_radius,
-            limit=50,
-            offline_seconds=stale_s,
-            now_ts=current.timestamp(),
+        # Step 3: Find and lock the best free rider. If nobody nearby is free and orders
+        # are piling up at this restaurant, search a wider radius (surge).
+        rider, reason = await _claim_best_rider(
+            db, redis, order, pickup_lat, pickup_lng, search_radius, stale_s, current
         )
-
-        # Skip riders who already received an offer for this order so timeouts move
-        # on to the next closest rider instead of looping on the same rider forever.
-        tried_ids = set(
-            (
-                await db.scalars(
-                    select(DispatchOffer.rider_id).where(DispatchOffer.order_id == order.id)
-                )
-            ).all()
-        )
-        unseen_candidates = [c for c in candidates if c.rider_id not in tried_ids]
-        ordered_candidates = unseen_candidates if unseen_candidates else candidates
-
-        # Step 4: Try each candidate closest-first; lock the rider row in Postgres
-        # before trusting capacity because Redis only knows location, not load.
-        chosen_rider: Actor | None = None
-        for candidate in ordered_candidates:
-            rider = await db.scalar(
-                select(Actor)
-                .where(Actor.id == candidate.rider_id, Actor.role == "rider")
-                .with_for_update(skip_locked=True)
+        if rider is None and await _is_surging(db, order.restaurant_id):
+            rider, reason = await _claim_best_rider(
+                db,
+                redis,
+                order,
+                pickup_lat,
+                pickup_lng,
+                search_radius * settings.surge_radius_multiplier,
+                stale_s,
+                current,
             )
-            if rider is not None and rider.active_load < rider.capacity:
-                chosen_rider = rider
-                break
+            if reason == AssignmentReason.NEAREST:
+                reason = AssignmentReason.SURGE
 
-        if chosen_rider is None:
+        if rider is None:
             # No free rider right now. Retry soon instead of dropping the job.
             job.next_run_at = current + timedelta(seconds=retry_s)
             job.updated_at = current
             await db.commit()
             return True
 
-        # Step 5: Reserve 1 slot, create the 30s offer, and wait in ONE transaction.
+        # Step 4: Reserve 1 slot, create the 30s offer, and wait in ONE transaction.
         # If the worker crashes before commit, Postgres rolls back all three writes.
         expires_at = current + timedelta(seconds=timeout_s)
-        chosen_rider.active_load += 1
+        rider.active_load += 1
         db.add(
             DispatchOffer(
                 order_id=order.id,
-                rider_id=chosen_rider.id,
+                rider_id=rider.id,
                 status=OfferStatus.PENDING.value,
+                assignment_reason=reason.value,
                 expires_at=expires_at,
                 created_at=current,
             )

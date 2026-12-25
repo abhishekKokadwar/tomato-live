@@ -1,6 +1,84 @@
 # ARCHITECTURE.md
 
-Living design log for Tomato Live. Updated module by module with decisions, alternatives, and failure cases.
+The first half is an overview: diagram, data model, trade-offs. The second half is the design log, module by module, with alternatives and failure cases.
+
+## Overview
+
+```mermaid
+flowchart LR
+    U["Customers, restaurants, riders"] -->|HTTPS| X["Caddy (TLS)"]
+    P["Payment provider"] -->|signed webhook| X
+    X --> A1["API process 1 + dispatch loop"]
+    X --> A2["API process 2 + dispatch loop"]
+    A1 & A2 -->|"transactions, row locks, job queue"| PG[("PostgreSQL")]
+    A1 & A2 -->|"GEO, Pub/Sub, rate limits"| RD[("Redis")]
+```
+
+PostgreSQL holds everything that must never be wrong: orders, assignments, payments. Redis holds what is fast-moving and replaceable: positions, live events, counters. Losing Redis pauses dispatch and tracking until riders ping again, but loses no order.
+
+### Data model
+
+```mermaid
+erDiagram
+    actors ||--o{ orders : "places / cooks / delivers"
+    orders ||--o{ payment_events : "paid by"
+    orders ||--o| dispatch_jobs : "queued as"
+    orders ||--o{ dispatch_offers : "offered in"
+    actors ||--o{ dispatch_offers : "receives"
+    actors {
+        uuid id PK
+        string role "customer, restaurant, rider, admin"
+        int capacity
+        int active_load "CHECK 0..capacity"
+    }
+    orders {
+        uuid id PK
+        uuid customer_id FK
+        uuid restaurant_id FK
+        uuid rider_id FK "null until accepted"
+        string status
+        string payment_status
+        numeric total
+        string idempotency_key "UNIQUE per customer"
+        string request_hash
+    }
+    payment_events {
+        string event_id PK "stops replays"
+        uuid order_id FK
+        numeric amount
+    }
+    dispatch_jobs {
+        uuid order_id FK "UNIQUE"
+        string status "PENDING, WAITING_OFFER, DONE, CANCELLED, EXHAUSTED"
+        timestamp next_run_at
+    }
+    dispatch_offers {
+        uuid order_id FK "UNIQUE while PENDING"
+        uuid rider_id FK
+        string status
+        string assignment_reason "NEAREST, BATCHED, SURGE"
+        timestamp expires_at
+    }
+```
+
+### Main trade-offs
+
+| Choice | Gain | Cost |
+| --- | --- | --- |
+| Job queue in PostgreSQL, not Redis or a broker | `READY` and its job commit together, so no order is lost | Workers poll every 0.25s; a broker would scale further |
+| Reserve a rider's slot when offering, not when accepting | A rider's last slot is never promised twice | An ignored offer holds a slot for 30 seconds |
+| One offer at a time | An order cannot reach two riders | A silent rider delays the order by 30 seconds |
+| Positions only in Redis | A ping never touches PostgreSQL | No location history |
+| SSE, not WebSocket | Plain HTTP, simple to proxy and test | One direction only |
+| One host for everything | Cheap and simple | No failover |
+
+### Three questions this design has to answer
+
+**How is double assignment prevented?** Three layers. Workers claim jobs with `FOR UPDATE SKIP LOCKED`, so two never hold the same order. Accepting locks the order row and checks it has no rider. A partial unique index allows one `PENDING` offer per order even if the code is wrong. Capacity is protected the same way: row lock, then a `CHECK` constraint.
+
+**What if a rider accepts after the timeout?** They get `409 OFFER_EXPIRED`. The same transaction releases their slot and requeues the order, so it moves on even if the expiry sweep has not run yet.
+
+**How do location writes scale?** A ping overwrites one entry in two Redis sorted sets in a single round trip, so storage grows with riders, not pings. 10,000 riders make 2,000 pings per second, within reach of one Redis node. Beyond that, split the keys by city, since dispatch never searches across cities.
 
 ## Scale Target
 - 50,000 orders/day in one city (average ~0.6 orders/sec, peak bursts much higher).
@@ -32,9 +110,9 @@ Living design log for Tomato Live. Updated module by module with decisions, alte
 5. **Dispatch queue strategy (flagged during initial design review, finalized in Module 5)**
    - Problem found in initial sketch: writing `READY` to PostgreSQL and pushing a job to Redis as two separate calls creates a **dual-write bug**. If the API crashes between the two writes, the order stays `READY` forever with no dispatch job.
    - Planned solution: store a durable job/outbox row inside **the same PostgreSQL transaction** that marks the order `READY`. Workers claim jobs with `SELECT ... FOR UPDATE SKIP LOCKED`.
-   - Open decision for Module 5: reserve rider capacity on offer creation (prevents over-offering, requires release on 30s expiry) vs check capacity atomically on accept (simpler expiry, possible `409 Conflict` if rider taps two offers).
+   - Decided in Module 5 in favour of reserving on offer: reserve rider capacity on offer creation (prevents over-offering, requires release on 30s expiry) vs check capacity atomically on accept (simpler expiry, possible `409 Conflict` if rider taps two offers).
 
-6. **Payment webhook security (planned for Module 3)**
+6. **Payment webhook security (built in Module 3)**
    - Verify HMAC-SHA256 over `"<t>.<raw_body>"` using the exact raw request bytes before JSON parsing.
    - Reject timestamps outside a freshness window (stops delayed replays).
    - Deduplicate event `id` via PostgreSQL `UNIQUE` constraint (stops replays inside the window and concurrent duplicate deliveries).
@@ -47,7 +125,7 @@ Living design log for Tomato Live. Updated module by module with decisions, alte
 - API crashes after committing `READY`, before notifying Redis -> solved by PostgreSQL outbox/job table in the same transaction.
 - Attacker replays an old captured payment webhook -> blocked by timestamp `t` signed inside the HMAC.
 - Attacker or provider replays a valid webhook 10 seconds later -> blocked by PostgreSQL `UNIQUE` constraint on event `id`.
-- Customer reconnects to SSE and misses an earlier Redis Pub/Sub message -> solved in Module 6 by sending the current snapshot from PostgreSQL/Redis before subscribing to live events.
+- Customer reconnects to SSE and misses an earlier Redis Pub/Sub message -> solved in Module 6 by subscribing first, then sending the current snapshot from PostgreSQL/Redis.
 - Redis or PostgreSQL goes down while API process stays alive -> `/health` reports `degraded` with HTTP `503`.
 
 ## Module 1 (M1): Auth, Roles, Validation, Error Format, and Eval Actors
@@ -288,3 +366,20 @@ Living design log for Tomato Live. Updated module by module with decisions, alte
 - Order `READY` with 2 expired offers and no assigned rider -> classified `OFFER_TIMED_OUT`, answer cites `2 offer(s) timed out`.
 - Rider assigned / picked up with no GPS ping in > 60s -> classified `RIDER_SIGNAL_LOST`.
 - Non-admin calls `GET /api/support/ops/delays` -> `403 FORBIDDEN`.
+
+## Module 8: Bonus Features and Hardening
+
+### Decisions
+
+1. **Rider choice is one query.** Preference: riders not yet offered this order, then batchable riders, then distance. PostgreSQL re-checks `active_load < capacity` after taking the row lock, so a rider who filled up a moment ago is skipped.
+2. **Batching** prefers a rider who has accepted, but not collected, another order from the same restaurant with a dropoff within 2 km. Rejected: full route optimisation, which is a lot of machinery for a capacity of 2.
+3. **Surge** doubles the radius only after the normal search fails and 3 or more orders wait at that restaurant. One stray order never pulls a rider from far away.
+4. **Four dispatchers per process.** Measurement showed orders waiting 2.6 to 4.1 seconds in our own queue because each process handled one at a time, mostly waiting on PostgreSQL. Four at once brought that to 0.9 seconds. `SKIP LOCKED` already made it safe.
+5. **Dispatch gives up after 10 minutes** (`EXHAUSTED`). Before this, abandoned orders were re-offered forever, ahead of fresh ones. Ops sees `DISPATCH_EXHAUSTED` and can requeue.
+6. **Rate limits fail open.** If Redis is unreachable the request goes through, because blocking every login would be worse.
+
+### Failure Cases Captured in M8
+- Restaurant registered at latitude 89 -> Redis GEO only supports up to 85.05, so its order used to fail every dispatch tick and block the queue behind it. Now `422` at the API.
+- Order status changes between the first read and the Pub/Sub subscribe -> the order is re-read after subscribing.
+- Admin forces `PICKED_UP` with no rider -> `409 NO_RIDER_ASSIGNED`. It used to strand the pending offer's slot.
+- Order total too large for `NUMERIC(10, 2)`, or a NUL character in a name -> `422` instead of `500`.

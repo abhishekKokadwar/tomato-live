@@ -10,7 +10,7 @@ from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager, suppress
 
 from fastapi import Depends, FastAPI, status
-from fastapi.responses import JSONResponse
+from fastapi.responses import JSONResponse, RedirectResponse
 from redis.asyncio import Redis
 
 from app.core.config import settings
@@ -65,6 +65,12 @@ app.include_router(orders.router)       # /api/orders/*   (M2: create, get, stat
 app.include_router(payments.router)     # /api/payments/* (M6: signed payment webhook)
 app.include_router(riders.router)       # /api/riders/*   (M3/M4: locations, offers, accept)
 app.include_router(support.router)      # /api/support/*  (M7: grounded AI support + ops delays)
+
+
+@app.get("/", include_in_schema=False)
+async def root() -> RedirectResponse:
+    """Send people who open the bare live link to the interactive API docs."""
+    return RedirectResponse("/docs")
 
 
 @app.get("/health", tags=["system"])

@@ -35,6 +35,13 @@ class DispatchJobStatus(str, Enum):
     WAITING_OFFER = "WAITING_OFFER"
     DONE = "DONE"
     CANCELLED = "CANCELLED"
+    EXHAUSTED = "EXHAUSTED"  # Nobody took it in time; waiting for ops to requeue.
+
+
+class AssignmentReason(str, Enum):
+    NEAREST = "NEAREST"
+    BATCHED = "BATCHED"
+    SURGE = "SURGE"
 
 
 class OfferStatus(str, Enum):
@@ -48,7 +55,7 @@ class DispatchJob(Base):
     __tablename__ = "dispatch_jobs"
     __table_args__ = (
         CheckConstraint(
-            "status IN ('PENDING', 'WAITING_OFFER', 'DONE', 'CANCELLED')",
+            "status IN ('PENDING', 'WAITING_OFFER', 'DONE', 'CANCELLED', 'EXHAUSTED')",
             name="ck_dispatch_jobs_status",
         ),
         Index("ix_dispatch_jobs_status_next_run_at", "status", "next_run_at"),
@@ -97,6 +104,10 @@ class DispatchOffer(Base):
             "status IN ('PENDING', 'ACCEPTED', 'EXPIRED', 'CANCELLED')",
             name="ck_dispatch_offers_status",
         ),
+        CheckConstraint(
+            "assignment_reason IN ('NEAREST', 'BATCHED', 'SURGE')",
+            name="ck_dispatch_offers_reason",
+        ),
         # Partial UNIQUE index: Postgres itself forbids two active PENDING offers
         # for the same order at the same time, while allowing past EXPIRED rows.
         Index(
@@ -128,6 +139,11 @@ class DispatchOffer(Base):
         String(20),
         nullable=False,
         default=OfferStatus.PENDING.value,
+    )
+    assignment_reason: Mapped[str] = mapped_column(
+        String(20),
+        nullable=False,
+        default=AssignmentReason.NEAREST.value,
     )
     expires_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
     created_at: Mapped[datetime] = mapped_column(

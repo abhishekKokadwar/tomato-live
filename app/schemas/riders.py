@@ -1,11 +1,12 @@
 """Pydantic request and response schemas for rider endpoints (M3 and M4)."""
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel
+
+from app.schemas.eval import LatLng
 
 
-class RiderLocationIn(BaseModel):
-    lat: float = Field(ge=-90, le=90)
-    lng: float = Field(ge=-180, le=180)
+class RiderLocationIn(LatLng):
+    pass
 
 
 class RiderLocationOut(BaseModel):
@@ -30,3 +31,4 @@ class AcceptOfferOut(BaseModel):
     order_id: str
     rider_id: str
     status: str
+    assignment_reason: str

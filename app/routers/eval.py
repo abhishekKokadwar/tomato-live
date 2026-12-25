@@ -11,6 +11,7 @@ from app.infra.db import get_db
 from app.infra.redis_client import get_redis
 from app.models.actor import Actor
 from app.schemas.eval import (
+    MAX_LAT,
     EvalActorOut,
     EvalActorsRequest,
     EvalActorsResponse,
@@ -23,7 +24,7 @@ router = APIRouter(prefix="/api/eval", tags=["eval"])
 
 def _offset_coord(base: float, index: int, step: float = 0.0005) -> float:
     ring = (index % 5) - 2
-    return max(-90.0, min(90.0, base + ring * step))
+    return max(-MAX_LAT, min(MAX_LAT, base + ring * step))
 
 
 def _offset_lng(base: float, index: int, step: float = 0.0005) -> float:

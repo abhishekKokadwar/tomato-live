@@ -4,6 +4,7 @@ from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.errors import AppError
+from app.core.rate_limit import limit_by_ip
 from app.core.security import (
     ActorContext,
     ActorRole,
@@ -18,6 +19,9 @@ from app.schemas.auth import ActorOut, AuthResponse, LoginRequest, RegisterReque
 
 router = APIRouter(prefix="/api/auth", tags=["auth"])
 
+# Slows password guessing, and each attempt costs a deliberately expensive Argon2 hash.
+auth_limit = Depends(limit_by_ip("auth", "rate_limit_auth_per_minute"))
+
 
 def _to_actor_out(actor: Actor) -> ActorOut:
     return ActorOut(
@@ -30,7 +34,12 @@ def _to_actor_out(actor: Actor) -> ActorOut:
     )
 
 
-@router.post("/register", response_model=AuthResponse, status_code=status.HTTP_201_CREATED)
+@router.post(
+    "/register",
+    response_model=AuthResponse,
+    status_code=status.HTTP_201_CREATED,
+    dependencies=[auth_limit],
+)
 async def register(
     payload: RegisterRequest,
     db: AsyncSession = Depends(get_db),
@@ -62,7 +71,7 @@ async def register(
     return AuthResponse(token=token, actor=_to_actor_out(actor))
 
 
-@router.post("/login", response_model=AuthResponse)
+@router.post("/login", response_model=AuthResponse, dependencies=[auth_limit])
 async def login(
     payload: LoginRequest,
     db: AsyncSession = Depends(get_db),
