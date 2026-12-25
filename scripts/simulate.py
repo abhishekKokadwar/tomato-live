@@ -50,7 +50,7 @@ class SimStats:
 
 
 def _sign_webhook(secret: str, timestamp: int, raw_body: bytes) -> str:
-    signed = f"{timestamp}.".encode("utf-8") + raw_body
+    signed = f"{timestamp}.".encode() + raw_body
     return hmac.new(secret.encode("utf-8"), signed, hashlib.sha256).hexdigest()
 
 

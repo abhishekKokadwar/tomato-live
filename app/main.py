@@ -15,9 +15,11 @@ from redis.asyncio import Redis
 
 from app.core.config import settings
 from app.core.errors import ERROR_RESPONSES, register_exception_handlers
+from app.core.logs import RequestLogMiddleware, setup_logging
 from app.infra.db import SessionLocal, check_postgres, dispose_engine
 from app.infra.redis_client import check_redis, create_redis_client, get_redis
-from app.routers import auth, eval as eval_router, menu, orders, payments, riders, support
+from app.routers import auth, menu, orders, payments, riders, support
+from app.routers import eval as eval_router
 from app.workers.dispatch_worker import run_dispatch_loop
 
 
@@ -30,6 +32,7 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
     - When ENABLE_DISPATCH_WORKER is true, the background dispatch loop runs alongside the API.
     - Closing Redis, stopping the worker, and disposing the DB pool in `finally` avoids leaks.
     """
+    setup_logging()
     settings.validate_for_env()
     app.state.redis = create_redis_client()
     worker_task: asyncio.Task[None] | None = None
@@ -67,6 +70,7 @@ app = FastAPI(
 # (401, 403, 404, 409, 422, 500) returns one consistent JSON shape:
 # {"error": {"code": ..., "message": ..., "details": ...}}.
 register_exception_handlers(app)
+app.add_middleware(RequestLogMiddleware)
 
 # Plug in each feature module's HTTP routes. Each router owns one URL prefix.
 app.include_router(auth.router)         # /api/auth/*     (M1: register, login, me)

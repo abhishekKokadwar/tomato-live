@@ -36,6 +36,9 @@ jobs:
       - name: Install locked dependencies
         run: uv sync --locked
 
+      - name: Lint
+        run: uv run ruff check .
+
       - name: Run pure unit tests (no DB or Redis required)
         run: |
           uv run pytest -v -k "(_unit or test_health or test_m1_auth or legal_and_illegal) and not live"
@@ -87,7 +90,7 @@ jobs:
           uv run alembic upgrade head
 
       - name: Run full pytest suite against live Postgres and Redis
-        run: uv run pytest -v
+        run: uv run pytest -v --cov --cov-report=term --cov-fail-under=90
 
   e2e:
     name: End-to-end simulation

@@ -8,8 +8,9 @@ Create Date: 2026-12-21
 from collections.abc import Sequence
 
 import sqlalchemy as sa
-from alembic import op
 from sqlalchemy.dialects import postgresql
+
+from alembic import op
 
 revision: str = "0003_create_payment_events"
 down_revision: str | None = "0002_create_orders"

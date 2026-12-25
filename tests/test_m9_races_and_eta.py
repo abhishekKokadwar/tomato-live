@@ -11,13 +11,14 @@ from app.infra.redis_client import create_redis_client
 from app.models.actor import Actor
 from app.models.dispatch import DispatchJob, DispatchJobStatus, DispatchOffer, OfferStatus
 from app.models.order import Order
-from app.services.dispatch import accept_offer, run_dispatch_tick
+from app.services.dispatch import accept_offer, expire_one_overdue_offer, run_dispatch_tick
 from app.services.location_store import (
     find_nearest_online_riders,
     prune_offline_riders,
     remove_rider_locations,
     update_rider_location,
 )
+from app.workers import dispatch_worker
 from tests.test_m5_dispatch import live_env  # noqa: F401
 from tests.test_m8_hardening import _offer_for, _seed
 
@@ -94,3 +95,55 @@ async def test_rider_who_pings_during_a_prune_stays_online_live(monkeypatch) -> 
     finally:
         await remove_rider_locations(redis, [rider_id])
         await redis.aclose()
+
+
+async def test_ignored_offer_moves_on_and_parallel_sweeps_free_the_slot_once_live(
+    live_env,  # noqa: F811
+) -> None:
+    """Nobody answers: after 30 seconds the sweep alone hands the order to the next rider."""
+    session_factory, redis, *_ = live_env
+    now = datetime.now(UTC)
+    _, (near, far), (order, other) = await _seed(
+        live_env, lat=52.0, rider_lngs=[0.001, 0.01], orders=2, now=now
+    )
+    # The near rider also holds a second order, so freeing a slot twice would show.
+    async with session_factory() as session:
+        for held in (order, other):
+            job = await session.scalar(select(DispatchJob).where(DispatchJob.order_id == held.id))
+            job.status = DispatchJobStatus.WAITING_OFFER.value
+            expires = now + timedelta(seconds=30 if held is order else 300)
+            job.next_run_at = expires
+            session.add(DispatchOffer(order_id=held.id, rider_id=near.id, expires_at=expires))
+        (await session.get(Actor, near.id)).active_load = 2
+        await session.commit()
+
+    early = now + timedelta(seconds=29)
+    assert not await expire_one_overdue_offer(session_factory, now=early)
+
+    late = now + timedelta(seconds=31)
+    swept = await asyncio.gather(
+        *(expire_one_overdue_offer(session_factory, now=late) for _ in range(4))
+    )
+    assert sorted(swept) == [False, False, False, True]
+    async with session_factory() as session:
+        assert (await session.get(Actor, near.id)).active_load == 1
+
+    await run_dispatch_tick(session_factory, redis, now=late)
+    assert (await _offer_for(session_factory, order.id)).rider_id == far.id
+
+
+async def test_dispatch_worker_survives_a_failed_tick_unit(monkeypatch) -> None:
+    """One database hiccup must not stop dispatch for good."""
+    stop, ticks = asyncio.Event(), 0
+
+    async def flaky_tick(*_args):
+        nonlocal ticks
+        ticks += 1
+        if ticks == 1:
+            raise ConnectionError("database went away")
+        stop.set()
+
+    monkeypatch.setattr(dispatch_worker, "run_dispatch_tick", flaky_tick)
+    loop = dispatch_worker.run_dispatch_loop(None, None, poll_interval=0, stop_event=stop)
+    await asyncio.wait_for(loop, timeout=2)
+    assert ticks > 1

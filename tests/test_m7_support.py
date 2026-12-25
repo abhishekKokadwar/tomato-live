@@ -20,7 +20,6 @@ from app.models.dispatch import DispatchJob, DispatchJobStatus, DispatchOffer, O
 from app.models.order import Order, PaymentStatus
 from app.services.location_store import remove_rider_locations, update_rider_location
 from app.services.support import (
-    _try_llm_answer,
     compose_grounded_answer,
     tool_classify_delay_reason,
 )
@@ -91,40 +90,6 @@ def test_delay_classifier_and_answer_composer_unit() -> None:
         rider_info=no_rider,
         prep_delay_minutes=15,
     ) == {"delay_reason": "KITCHEN_PREP_DELAY", "is_delayed": True}
-
-
-async def test_llm_guard_rejects_hallucinated_status_unit(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Unit test: LLM output that drops/invents status falls back to None (deterministic)."""
-    monkeypatch.setattr(settings, "llm_api_key", "sk-test-fake-key")
-
-    class _FakeResp:
-        def raise_for_status(self):
-            return None
-
-        def json(self):
-            return {"choices": [{"message": {"content": "Your food is DELIVERED and at your door."}}]}
-
-    class _FakeClient:
-        def __init__(self, *args, **kwargs):
-            pass
-
-        async def __aenter__(self):
-            return self
-
-        async def __aexit__(self, *args):
-            return False
-
-        async def post(self, *args, **kwargs):
-            return _FakeResp()
-
-    monkeypatch.setattr("app.services.support.httpx.AsyncClient", _FakeClient)
-
-    result = await _try_llm_answer(
-        question="Where is my order?",
-        tool_outputs={"get_order_status": {"status": "READY"}},
-        real_status="READY",
-    )
-    assert result is None
 
 
 @pytest.fixture

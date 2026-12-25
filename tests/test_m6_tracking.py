@@ -5,6 +5,7 @@ import json
 import time
 import uuid
 from decimal import Decimal
+from itertools import pairwise
 
 import pytest
 from httpx import ASGITransport, AsyncClient
@@ -100,7 +101,7 @@ def test_eta_follows_the_traffic_of_the_hour_unit() -> None:
     assert rush / night == pytest.approx(1.7 / 0.8, rel=0.02)
 
     minutes = [traffic_factor(_ist(m / 60)) for m in range(24 * 60 + 1)]
-    assert max(abs(b - a) for a, b in zip(minutes, minutes[1:])) < 0.01
+    assert max(abs(b - a) for a, b in pairwise(minutes)) < 0.01
 
 
 def test_sse_frame_format_unit() -> None:

@@ -1,16 +1,22 @@
 # Single-host production stack: HTTPS proxy + API + Postgres + Redis.
 # Needs a .env next to it, see "Deployment" in README.md.
+x-service: &service
+  restart: unless-stopped
+  # Without a cap, months of logs would fill the disk and stop the database.
+  logging: {driver: json-file, options: {max-size: 10m, max-file: "3"}}
+
 services:
   caddy:
+    <<: *service
     image: caddy:2-alpine
     # Obtains and renews the TLS certificate for SITE_ADDRESS by itself.
     command: caddy reverse-proxy --from ${SITE_ADDRESS:?set SITE_ADDRESS} --to api:8000
     ports: ["80:80", "443:443"]
     volumes: ["caddy_data:/data"]
     depends_on: [api]
-    restart: unless-stopped
 
   api:
+    <<: *service
     build: .
     environment:
       APP_ENV: production
@@ -30,9 +36,9 @@ services:
     depends_on:
       postgres: {condition: service_healthy}
       redis: {condition: service_healthy}
-    restart: unless-stopped
 
   postgres:
+    <<: *service
     image: postgres:16-alpine
     environment:
       POSTGRES_USER: tomato
@@ -44,9 +50,9 @@ services:
       interval: 5s
       timeout: 3s
       retries: 10
-    restart: unless-stopped
 
   redis:
+    <<: *service
     image: redis:7-alpine
     command: ["redis-server", "--appendonly", "yes"]
     volumes: ["redis_data:/data"]
@@ -55,9 +61,31 @@ services:
       interval: 5s
       timeout: 3s
       retries: 10
-    restart: unless-stopped
+
+  # A dump on start and then daily, kept for 7 days. Restore steps are in README.md.
+  # ponytail: same disk as the database, so it covers mistakes, not a lost server.
+  backup:
+    <<: *service
+    image: postgres:16-alpine
+    environment:
+      PGPASSWORD: ${POSTGRES_PASSWORD}
+    command:
+      - sh
+      - -c
+      - |
+        while true; do
+          pg_dump -h postgres -U tomato -Fc -f /backups/partial tomato \
+            && mv /backups/partial "/backups/tomato-$$(date +%F).dump" \
+            && echo "backup ok" || echo "backup FAILED"
+          find /backups -name 'tomato-*.dump' -mtime +7 -delete
+          sleep 86400
+        done
+    volumes: ["backups:/backups"]
+    depends_on:
+      postgres: {condition: service_healthy}
 
 volumes:
+  backups:
   caddy_data:
   postgres_data:
   redis_data:

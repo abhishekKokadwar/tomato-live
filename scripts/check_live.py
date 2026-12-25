@@ -124,6 +124,8 @@ async def check_demo_logins(api: Api) -> None:
         body = await api.call("POST", "/api/auth/login", json=creds)
         assert body["actor"]["role"] == role
     await api.call("GET", "/api/support/ops/delays", body)
+    metrics = await api.call("GET", "/api/support/ops/metrics", body)
+    assert metrics["orders_waiting_for_rider"] >= 0 and "last_hour" in metrics
 
 
 async def check_idempotency_and_states(api: Api) -> None:

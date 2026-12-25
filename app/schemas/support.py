@@ -32,6 +32,7 @@ class SupportAskResponse(BaseModel):
     answer: str
     eta_seconds: int | None
     tool_calls: list[ToolCallTrace]
+    llm_tools_used: list[str]
     grounded_by: str
 
 
@@ -42,6 +43,7 @@ class OpsOrderDelayItem(BaseModel):
     is_delayed: bool
     age_minutes: float
     expired_offers: int
+    slowest_stage: str
     eta_seconds: int | None
 
 

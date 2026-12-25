@@ -138,13 +138,8 @@ async def test_unclaimed_order_is_parked_then_requeued_live(live_env) -> None:  
     async with session_factory() as session:
         job = await session.scalar(select(DispatchJob).where(DispatchJob.order_id == order.id))
         assert job.status == DispatchJobStatus.EXHAUSTED.value
-        history = await support.tool_get_dispatch_history(session, order_id=order.id)
-        delay = support.tool_classify_delay_reason(
-            order_info={"status": "READY", "payment_status": "SUCCEEDED", "minutes_in_current_status": 11},
-            dispatch_info=history,
-            rider_info={"rider_assigned": False, "rider_online": None},
-        )
-        assert delay == {"delay_reason": "DISPATCH_EXHAUSTED", "is_delayed": True}
+        [facts] = await support._run_tools(session, redis, [order], now=now)
+        assert facts["classify_delay_reason"] == {"delay_reason": "DISPATCH_EXHAUSTED", "is_delayed": True}
         await session.rollback()
         await requeue_exhausted_job(session, order.id)
         with pytest.raises(AppError):
@@ -252,32 +247,6 @@ async def test_rate_limit_returns_429_with_retry_after_live(monkeypatch) -> None
     await redis.zrem("riders:geo", str(rider_id), str(other_id))
     await redis.zrem("riders:last_seen", str(rider_id), str(other_id))
     await redis.aclose()
-
-
-async def test_llm_reply_naming_two_statuses_is_rejected_unit(monkeypatch) -> None:
-    """Containing the real status is not enough if the reply also claims another one."""
-    monkeypatch.setattr(settings, "llm_api_key", "sk-test-fake-key")
-    replies = iter(["It is READY, in fact already DELIVERED.", "It is READY, delivered soon."])
-
-    class FakeResponse:
-        def raise_for_status(self):
-            return None
-
-        def json(self):
-            return {"choices": [{"message": {"content": next(replies)}}]}
-
-    async def fake_post(self, *args, **kwargs):
-        return FakeResponse()
-
-    monkeypatch.setattr(support.httpx.AsyncClient, "post", fake_post)
-
-    async def ask():
-        return await support._try_llm_answer(
-            question="where?", tool_outputs={}, real_status="READY"
-        )
-
-    assert await ask() is None
-    assert await ask() == "It is READY, delivered soon."
 
 
 async def test_prices_come_from_the_menu_live(live_env, monkeypatch) -> None:  # noqa: F811

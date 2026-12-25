@@ -1,5 +1,6 @@
 """AI support and ops delay classification endpoints (M7)."""
 
+from typing import Any
 from uuid import UUID
 
 from fastapi import APIRouter, Depends, status
@@ -12,7 +13,7 @@ from app.infra.db import get_db
 from app.infra.redis_client import get_redis
 from app.schemas.support import OpsDelaysResponse, SupportAskRequest, SupportAskResponse
 from app.services.dispatch import requeue_exhausted_job
-from app.services.support import ask_support, list_ops_delays
+from app.services.support import ask_support, dispatch_metrics, list_ops_delays
 
 router = APIRouter(prefix="/api/support", tags=["support"])
 
@@ -30,7 +31,7 @@ async def support_ask(
 ) -> SupportAskResponse:
     """Answer 'where is my order?' or 'why is it late?' strictly from real tool data.
 
-    If a customer omits `order_id`, we look up that customer's most recent order.
+    If a customer omits `order_id`, we use their latest unfinished order, or their latest one.
     If a caller passes another user's `order_id`, ownership fails with 403 before
     any order facts are read into the answer or optional LLM prompt.
     """
@@ -53,6 +54,16 @@ async def ops_delays(
     """Return active orders grouped by real delay reason (admin only)."""
     result = await list_ops_delays(db, redis)
     return OpsDelaysResponse(**result)
+
+
+@router.get("/ops/metrics")
+async def ops_metrics(
+    _: ActorContext = Depends(require_roles(ActorRole.ADMIN)),
+    db: AsyncSession = Depends(get_db),
+    redis: Redis = Depends(get_redis),
+) -> dict[str, Any]:
+    """Queue depth, dispatch wait, offer outcomes, and riders online (admin only)."""
+    return await dispatch_metrics(db, redis)
 
 
 @router.post("/ops/orders/{order_id}/redispatch", status_code=status.HTTP_204_NO_CONTENT)

@@ -359,21 +359,25 @@ erDiagram
 
 2. **Ownership check inside the tool layer**
    - `_resolve_order_for_actor()` verifies caller role and order ownership (`403 FORBIDDEN`) **before** any order data is read into the answer builder or optional LLM prompt. Prompt text in `question` cannot leak another customer's order.
-   - When a customer omits `order_id`, we resolve that customer's most recent order automatically.
+   - When a customer omits `order_id`, we use their latest unfinished order, or their latest one if all are finished.
 
 3. **Deterministic delay classification for ops**
    - Labels derived strictly from real database and Redis signals:
      `PAYMENT_PENDING`, `PAYMENT_FAILED`, `WAITING_RESTAURANT_ACCEPT`, `PREPARING`, `KITCHEN_PREP_DELAY`, `WAITING_RIDER_RESPONSE`, `OFFER_TIMED_OUT`, `NO_RIDER_AVAILABLE`, `RIDER_SIGNAL_LOST`, `RIDER_EN_ROUTE_TO_PICKUP`, `RIDER_EN_ROUTE_TO_DROPOFF`, `ORDER_DELIVERED`, `ORDER_CANCELLED`.
-   - `GET /api/support/ops/delays` (admin only) groups all active orders by `delay_reason`.
+   - `GET /api/support/ops/delays` (admin only) groups all active orders by `delay_reason`, with the slowest stage of each. It takes three SQL queries however many orders there are.
 
-4. **Optional LLM wrapper with grounded fallback**
-   - If `LLM_API_KEY` is configured, `_try_llm_answer()` calls the model with `temperature=0` and only the verified JSON tool outputs.
-   - If the key is missing, the HTTP call fails, or the reply does not contain the exact real `order.status`, it falls back cleanly to `compose_grounded_answer()`.
+4. **The model calls tools, but the server decides what they can see**
+   - The model picks from the four tools through standard function calling. The tools take no arguments, because the order was already fixed by the ownership check. That closes prompt injection as a way to reach other orders.
+   - Facts are read once, before the model starts. Tool calls return parts of that snapshot, so the status cannot change halfway through a conversation, and no database connection is held while the model thinks.
+   - `_is_grounded()` then checks the reply: exact status present, no other status claimed in code or in words, and every number within 1 of a number the tools returned. A model that answers without calling a tool is rejected even if it is right.
+   - Any failure (no key, timeout of 15 seconds, five turns without an answer, rejected reply) falls back to `compose_grounded_answer()`, which uses the same facts.
+   - Rejected: a second model as judge. It would catch numbers written in words, at twice the cost and delay.
 
 ### Failure Cases Captured in M7
 - Customer A asks about Customer B's `order_id` -> `403 FORBIDDEN` before any data enters the answer or LLM prompt.
 - No `LLM_API_KEY` configured (or LLM API outage / timeout) -> deterministic grounded answer still succeeds with `200 OK`.
-- LLM returns a wrong status (does not contain real `order.status`) -> rejected and replaced by deterministic grounded answer.
+- LLM returns a wrong status or an invented number, or skips the tools -> rejected and replaced by the deterministic grounded answer.
+- Order is late but its current step is fine -> the answer names the slowest stage. It used to say only that the rider was on the way.
 - Order `READY` with 2 expired offers and no assigned rider -> classified `OFFER_TIMED_OUT`, answer cites `2 offer(s) timed out`.
 - Rider assigned / picked up with no GPS ping in > 60s -> classified `RIDER_SIGNAL_LOST`.
 - Non-admin calls `GET /api/support/ops/delays` -> `403 FORBIDDEN`.
@@ -399,3 +403,13 @@ erDiagram
 - Order status changes between the first read and the Pub/Sub subscribe -> the order is re-read after subscribing.
 - Admin forces `PICKED_UP` with no rider -> `409 NO_RIDER_ASSIGNED`. It used to strand the pending offer's slot.
 - Order total too large for `NUMERIC(10, 2)`, or a NUL character in a name -> `422` instead of `500`.
+
+## Module 9: Running It Unattended
+
+The live link has to survive for weeks without anyone watching.
+
+1. **Request logs are plain ASGI middleware**, because Starlette's `BaseHTTPMiddleware` interferes with long SSE streams. The request ID lives in a `ContextVar`, so any line logged during a request carries it, including a crash.
+2. **Metrics come from SQL, not in-process counters.** There are two API processes, so counters in memory would each show half the picture. The cost is no history.
+3. **Log files are capped.** Unbounded container logs would eventually fill the disk and stop PostgreSQL.
+4. **Backups are daily dumps on the same host.** The restore was tested by emptying the orders table and getting every row back. Off-host copies are the next step.
+5. **Uptime is checked from outside**, by a scheduled GitHub Action, since a server cannot report its own death.

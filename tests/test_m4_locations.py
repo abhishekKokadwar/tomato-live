@@ -2,7 +2,6 @@
 
 import uuid
 
-import pytest
 from httpx import ASGITransport, AsyncClient
 
 from app.core.security import ActorRole, create_access_token

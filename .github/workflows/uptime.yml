@@ -1,0 +1,27 @@
+name: Uptime
+
+# GitHub emails the repository owner when a scheduled run fails.
+on:
+  schedule:
+    - cron: "17 * * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  live:
+    name: Live deployment answers
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Check health, docs, and certificate
+        env:
+          LIVE_URL: https://15-252-52-209.sslip.io
+        run: |
+          for path in /health /docs; do
+            curl -fsS --retry 5 --retry-delay 15 --retry-all-errors --max-time 20 -o /dev/null "$LIVE_URL$path"
+          done
+          # Renewed automatically 30 days ahead, so under 7 days left means renewal is broken.
+          echo | openssl s_client -connect "${LIVE_URL#https://}:443" -servername "${LIVE_URL#https://}" 2>/dev/null \
+            | openssl x509 -noout -checkend 604800

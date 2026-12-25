@@ -115,7 +115,15 @@ An accept that ties with the expiry sweep waits for the same lock and gets `409 
 `GET /api/orders/:id/track` verifies ownership, **subscribes to Redis Pub/Sub before building the snapshot** (preventing missed events mid-setup), refreshes the Redis route cache, and calls `await db.close()` before streaming so open viewers hold zero PostgreSQL connections. A rider with `capacity = 2` fans out one 5-second ping to every order in `rider:{id}:active_orders`, each with its own ETA. The ETA follows the rider through every stop still ahead, adds 2 minutes per earlier stop, and allows for the usual traffic at that hour (`stops_before_yours` and `traffic_factor` show the reasoning). It is `null` once a rider has been silent for 60 seconds. Streams send `: keepalive` comments every 15s and close cleanly on `DELIVERED` or `CANCELLED`.
 
 ### 7. Grounded AI support and ops delay classification
-`POST /api/support/ask` runs four real tools before composing any answer: `get_order_status`, `get_dispatch_history`, `get_rider_eta`, and `classify_delay_reason`. Ownership is enforced inside the tool layer (`403`) before any order data enters an answer or prompt. Responses include the full `tool_calls` trace and deterministic ops labels such as `PAYMENT_PENDING`, `OFFER_TIMED_OUT`, `NO_RIDER_AVAILABLE`, `KITCHEN_PREP_DELAY`, and `RIDER_SIGNAL_LOST`. When `LLM_API_KEY` is set, the LLM (Gemini by default) only phrases verified tool JSONs and falls back to the deterministic answer if the call fails or drops the real status. Admins also get `GET /api/support/ops/delays`.
+`POST /api/support/ask` answers "where is my order?" and "why is it late?" from four tools: `get_order_status`, `get_dispatch_history`, `get_rider_eta`, and `classify_delay_reason`.
+
+- **The model calls the tools.** With `LLM_API_KEY` set (Gemini by default), the model gets the question and the tool list, chooses what to look up, and writes the reply. `llm_tools_used` shows what it called.
+- **It cannot reach another order.** Ownership is checked first (`403`), and the tools take no arguments, so no wording of the question can point one at someone else's order.
+- **Its reply is checked.** A reply with a wrong status, a number the tools never returned, or no tool call at all is thrown away.
+- **It always answers.** Without a key, or when a reply is rejected, a plain answer is built from the same facts. `grounded_by` says which one you got.
+- **Late orders get a cause.** Time is split into the restaurant, finding a rider, and the trip, so an order that is moving but late still explains why.
+
+For ops, `GET /api/support/ops/delays` labels every active order (`PAYMENT_PENDING`, `KITCHEN_PREP_DELAY`, `OFFER_TIMED_OUT`, `NO_RIDER_AVAILABLE`, `RIDER_SIGNAL_LOST`, and more) with its slowest stage, and `GET /api/support/ops/metrics` shows whether dispatch is keeping up.
 
 ### 8. Bonus features
 - **Batching:** a rider already heading to the same restaurant, whose other dropoff is within 2 km, is preferred over a slightly closer rider. The accept response shows `"assignment_reason": "BATCHED"`.
@@ -145,6 +153,7 @@ An accept that ties with the expiry sweep waits for the same lock and gets `409 
 | `POST` | `/api/riders/:id/offers/:offerId/accept` | Owning `rider` / `admin` | Accepts offer within 30s (`409 OFFER_EXPIRED` after timeout) |
 | `POST` | `/api/support/ask` | Participant / `admin` | Grounded order Q&A with tool traces and `delay_reason` |
 | `GET` | `/api/support/ops/delays` | `admin` | Active orders grouped by delay reason |
+| `GET` | `/api/support/ops/metrics` | `admin` | Queue depth, wait for a first offer, offer outcomes, riders online |
 | `POST` | `/api/support/ops/orders/:id/redispatch` | `admin` | Requeues an order whose dispatch gave up after 10 minutes |
 
 ---
@@ -162,7 +171,7 @@ app/
 ├── routers/               # Thin HTTP endpoints
 └── workers/               # Standalone or in-process dispatch worker loop
 alembic/versions/          # Migrations 0001 through 0006
-tests/                     # Unit and live Docker integration tests (47 total)
+tests/                     # Unit and live Docker integration tests (66 total)
 scripts/                   # Load simulator, live contract check, demo logins
 Dockerfile, docker-compose.prod.yml   # Production stack
 ARCHITECTURE.md            # Diagram, data model, trade-offs, failure cases
@@ -228,6 +237,18 @@ docker compose -f docker-compose.prod.yml exec api python -m scripts.seed_demo
 
 Migrations run on start, and containers restart after a reboot. `ENABLE_EVAL_HOOKS` lets anyone create test actors and lets restaurants without a menu take orders priced by the request, because the evaluation tests have no way to create a menu. Leave it off outside an evaluation.
 
+**Backups:** the `backup` service dumps the database on start and then daily, and keeps 7 days. To restore the newest one:
+
+```bash
+docker compose -f docker-compose.prod.yml stop api
+docker compose -f docker-compose.prod.yml exec backup sh -c 'pg_restore -h postgres -U tomato -d tomato --clean --if-exists "$(ls -t /backups/tomato-*.dump | head -1)"'
+docker compose -f docker-compose.prod.yml start api
+```
+
+**Logs:** every request logs one JSON line with its ID, which is also returned as `X-Request-ID`. To follow one request: `docker compose -f docker-compose.prod.yml logs api | grep <id>`. Logs are capped at 30 MB per service.
+
+**Uptime:** a [scheduled GitHub Action](.github/workflows/uptime.yml) checks the live site and its certificate every hour, and GitHub emails the owner if it fails.
+
 Verify a deployment from anywhere (about 40 seconds, covers the contract and every bonus feature):
 
 ```bash
@@ -245,7 +266,7 @@ uv run pytest -v
 Latest verified run against Docker PostgreSQL 16 (`localhost:5433`) and Redis 7 (`localhost:6379`) with migrations `0001` through `0006`:
 
 ```text
-52 passed
+66 passed
 ```
 
 Coverage includes:
@@ -258,7 +279,11 @@ Coverage includes:
 - ETA countdown, extra stops, rush hour, and silent riders; 2-order single-ping fan-out, live SSE `snapshot -> location -> DELIVERED` stream close
 - Accept that waits behind the expiry sweep; ping that lands during an offline prune
 - Batching and surge preference, dispatch give-up and requeue, status change during SSE connect, `429` limits, inputs PostgreSQL or Redis cannot store
-- Grounded AI support tool traces, cross-customer `403`, `OFFER_TIMED_OUT`, `RIDER_SIGNAL_LOST`, LLM hallucination fallback, and admin `/api/support/ops/delays`
+- Ignored offer moving on after 30 seconds with four sweeps racing; dispatch worker surviving an error
+- AI support: tool calling, rejection of invented statuses and numbers, cross-customer `403`, cause of lateness, ops endpoints
+- Request IDs and JSON logs, including for a crash
+
+CI runs lint, unit tests, the full suite with migrations up and down, the simulator, and the live contract check. It fails below 90% coverage (now 92%)
 
 ### Running the load simulator (G2)
 
@@ -298,9 +323,9 @@ One API container with two processes on a laptop, sharing it with the benchmark,
 - **ETA uses typical traffic, not live traffic:** the hourly factors are assumptions, so an accident or a closed road will not show. Distance is straight-line times `1.25`, not a road route. The rider is assumed to go to the nearest stop first.
 - **Inline Redis pruning:** `find_nearest_online_riders()` prunes stale riders on each lookup; at 100k+ riders, pruning should move to a periodic background job and Redis should shard by city.
 - **SSE Pub/Sub connections:** Each active SSE watcher currently opens one Redis Pub/Sub subscription; very high concurrency should share one subscription per order inside each API worker.
-- **Single host:** the live deployment has no failover, and its database is not backed up. Managed PostgreSQL and Redis are the next step.
-- **LLM guard covers statuses only:** a reply that omits the real status or names another one is replaced by the deterministic answer. A wrong number in otherwise correct text would not be caught.
-- **Minimal observability:** `/health` and worker exception logging are present; structured JSON logs, request IDs, Prometheus metrics, and tracing are not yet added.
+- **Single host:** the live deployment has no failover, and backups sit on the same disk as the database. They cover mistakes, not a lost server. Managed PostgreSQL and Redis are the next step.
+- **LLM guard is pattern-based:** a wrong number written in words ("ten minutes") would not be caught.
+- **No tracing or metrics history:** logs carry request IDs and `/ops/metrics` shows the present, but nothing stores or graphs them over time.
 
 ---
 
@@ -309,4 +334,4 @@ One API container with two processes on a laptop, sharing it with the benchmark,
 | Date | Tool | Used for | How it was checked |
 | --- | --- | --- | --- |
 | 22 Dec 2026 | Antigravity and Claude Code | Development and debugging of the first version | 35 tests, the load simulator, and GitHub Actions |
-| 25 Dec 2026 | Claude Code (Claude Opus 5.6) | Reviewed the code against the brief. Wrote the batching, surge, rate limiting, and menu features, the dispatch concurrency change, the edge-case fixes, their tests, `scripts/check_live.py`, the container setup, and these docs. A second review found and fixed the accept/expiry race and the offline prune race, and rebuilt the ETA | 52 tests; the new tests were confirmed to fail with the fixes removed; load simulator before and after; full contract check on the live deployment |
+| 25 Dec 2026 | Claude Code (Claude Opus 5.6) | Reviewed the code against the brief. Wrote the batching, surge, rate limiting, and menu features, the dispatch concurrency change, the edge-case fixes, their tests, `scripts/check_live.py`, the container setup, and these docs. A second review found and fixed the accept/expiry race and the offline prune race, and rebuilt the ETA. Later added LLM tool calling with a stricter guard, ops metrics, request logs, backups, and the uptime check | 66 tests; the new tests were confirmed to fail with the fixes removed; load simulator before and after; full contract check on the live deployment |

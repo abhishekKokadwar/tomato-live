@@ -17,6 +17,7 @@ from redis.asyncio import Redis
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from app.core.config import settings
+from app.core.logs import setup_logging
 from app.infra.db import SessionLocal, dispose_engine
 from app.infra.redis_client import create_redis_client
 from app.services.dispatch import run_dispatch_tick
@@ -51,7 +52,7 @@ async def run_dispatch_loop(
 
 
 async def _main() -> None:
-    logging.basicConfig(level=logging.INFO)
+    setup_logging()
     redis = create_redis_client()
     try:
         logger.info("Starting standalone dispatch worker")

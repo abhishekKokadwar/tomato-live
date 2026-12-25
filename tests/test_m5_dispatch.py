@@ -18,7 +18,7 @@ from app.infra.redis_client import create_redis_client
 from app.main import app, lifespan
 from app.models.actor import Actor
 from app.models.dispatch import DispatchJob, DispatchJobStatus, DispatchOffer, OfferStatus
-from app.models.order import Order, OrderStatus, PaymentStatus
+from app.models.order import Order, PaymentStatus
 from app.services.dispatch import accept_offer, enqueue_dispatch_job, run_dispatch_tick
 from app.services.location_store import remove_rider_locations, update_rider_location
 

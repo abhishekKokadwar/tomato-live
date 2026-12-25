@@ -6,6 +6,8 @@ from fastapi.responses import JSONResponse
 from pydantic import BaseModel
 from starlette.exceptions import HTTPException as StarletteHTTPException
 
+from app.core.logs import request_id
+
 
 class ErrorBody(BaseModel):
     code: str
@@ -117,8 +119,11 @@ def register_exception_handlers(app: FastAPI) -> None:
 
     @app.exception_handler(Exception)
     async def handle_unexpected_error(_: Request, __: Exception) -> JSONResponse:
+        # This handler runs outside the log middleware, so it adds the ID itself.
+        rid = request_id.get()
         return error_response(
             status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
             code="INTERNAL_ERROR",
             message="An unexpected error occurred",
+            headers={"X-Request-ID": rid} if rid else None,
         )
