@@ -3,7 +3,34 @@ from typing import Any
 from fastapi import FastAPI, Request, status
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
+from pydantic import BaseModel
 from starlette.exceptions import HTTPException as StarletteHTTPException
+
+
+class ErrorBody(BaseModel):
+    code: str
+    message: str
+    details: Any = None
+
+
+class ErrorResponse(BaseModel):
+    """The one shape every error uses."""
+
+    error: ErrorBody
+
+
+# Documented on every route; 422 replaces FastAPI's default schema, which we never return.
+ERROR_RESPONSES: dict[int | str, dict[str, Any]] = {
+    code: {"model": ErrorResponse, "description": text}
+    for code, text in {
+        401: "Missing or invalid credentials",
+        403: "Authenticated, but not allowed",
+        404: "Not found",
+        409: "Conflicts with the current state",
+        422: "Invalid input",
+        429: "Rate limited, see Retry-After",
+    }.items()
+}
 
 
 class AppError(Exception):

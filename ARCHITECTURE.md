@@ -25,6 +25,7 @@ erDiagram
     orders ||--o| dispatch_jobs : "queued as"
     orders ||--o{ dispatch_offers : "offered in"
     actors ||--o{ dispatch_offers : "receives"
+    actors ||--o{ menu_items : "sells"
     actors {
         uuid id PK
         string role "customer, restaurant, rider, admin"
@@ -41,6 +42,12 @@ erDiagram
         numeric total
         string idempotency_key "UNIQUE per customer"
         string request_hash
+    }
+    menu_items {
+        uuid restaurant_id FK
+        string name "UNIQUE per restaurant"
+        numeric price
+        bool available
     }
     payment_events {
         string event_id PK "stops replays"
@@ -356,12 +363,12 @@ erDiagram
    - `GET /api/support/ops/delays` (admin only) groups all active orders by `delay_reason`.
 
 4. **Optional LLM wrapper with grounded fallback**
-   - If `OPENAI_API_KEY` is configured, `_try_llm_answer()` calls the model with `temperature=0` and only the verified JSON tool outputs.
+   - If `LLM_API_KEY` is configured, `_try_llm_answer()` calls the model with `temperature=0` and only the verified JSON tool outputs.
    - If the key is missing, the HTTP call fails, or the reply does not contain the exact real `order.status`, it falls back cleanly to `compose_grounded_answer()`.
 
 ### Failure Cases Captured in M7
 - Customer A asks about Customer B's `order_id` -> `403 FORBIDDEN` before any data enters the answer or LLM prompt.
-- No `OPENAI_API_KEY` configured (or LLM API outage / timeout) -> deterministic grounded answer still succeeds with `200 OK`.
+- No `LLM_API_KEY` configured (or LLM API outage / timeout) -> deterministic grounded answer still succeeds with `200 OK`.
 - LLM returns a wrong status (does not contain real `order.status`) -> rejected and replaced by deterministic grounded answer.
 - Order `READY` with 2 expired offers and no assigned rider -> classified `OFFER_TIMED_OUT`, answer cites `2 offer(s) timed out`.
 - Rider assigned / picked up with no GPS ping in > 60s -> classified `RIDER_SIGNAL_LOST`.
@@ -378,7 +385,12 @@ erDiagram
 5. **Dispatch gives up after 10 minutes** (`EXHAUSTED`). Before this, abandoned orders were re-offered forever, ahead of fresh ones. Ops sees `DISPATCH_EXHAUSTED` and can requeue.
 6. **Rate limits fail open.** If Redis is unreachable the request goes through, because blocking every login would be worse.
 
+7. **Prices come from `menu_items`.** Orders copy the name and price, so later menu edits never change a past order. If the customer sends the price they saw and it differs, the order is refused instead of charging a surprise. Restaurants without a menu cannot take orders, except when `ENABLE_EVAL_HOOKS` is on: the evaluation tests have no way to create a menu.
+8. **The idempotency hash covers the request, not the resolved prices**, so a retry after a price change still returns the original order.
+9. **Gemini through its OpenAI-style API**, so changing provider is a setting. The model only words facts that the tools already fetched.
+
 ### Failure Cases Captured in M8
+- Customer edits `unit_price` to pay less -> `409 PRICE_MISMATCH`.
 - Restaurant registered at latitude 89 -> Redis GEO only supports up to 85.05, so its order used to fail every dispatch tick and block the queue behind it. Now `422` at the API.
 - Order status changes between the first read and the Pub/Sub subscribe -> the order is re-read after subscribing.
 - Admin forces `PICKED_UP` with no rider -> `409 NO_RIDER_ASSIGNED`. It used to strand the pending offer's slot.

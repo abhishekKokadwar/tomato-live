@@ -2,8 +2,7 @@
 
 Key engineering ideas in this file:
 - Totals are calculated server-side with Decimal (NUMERIC(10, 2) in Postgres) so
-  binary float rounding drift cannot occur. Item prices still come from the client
-  because there is no menu catalog yet (see README limitations).
+  binary float rounding drift cannot occur, from the restaurant's own menu prices.
 - Order creation is idempotent per (customer_id, idempotency_key) and protected by
   a PostgreSQL UNIQUE constraint plus a SHA-256 hash of the request payload.
 - Reads check ownership so one customer cannot read another customer's order.
@@ -34,6 +33,7 @@ from app.infra.db import get_db
 from app.infra.redis_client import get_redis
 from app.models.actor import Actor
 from app.models.dispatch import DispatchJob
+from app.models.menu import MenuItem
 from app.models.order import Order, OrderStatus, PaymentStatus
 from app.schemas.orders import (
     CreateOrderRequest,
@@ -89,55 +89,73 @@ def _to_order_out(order: Order) -> OrderOut:
     )
 
 
-def _compute_total_and_items(payload: CreateOrderRequest) -> tuple[Decimal, list[dict[str, Any]]]:
-    """Compute the order total on the server using exact base-10 Decimal math.
+async def _price_items(
+    db: AsyncSession, payload: CreateOrderRequest
+) -> tuple[Decimal, list[dict[str, Any]]]:
+    """Price the cart from the restaurant's menu, using exact base-10 Decimal math.
 
     Why not binary float:
     In IEEE-754 float, 0.1 + 0.2 equals 0.30000000000000004. That drift can make
     exact equality checks against payment webhook amounts fail later.
-    Each unit_price is saved in JSONB as a plain decimal string ("120.50") so the
-    stored item snapshot never loses precision.
+    Each price is saved in JSONB as a plain decimal string ("120.50") so the stored
+    snapshot never loses precision, and later menu edits never change a past order.
     """
+    menu = list(
+        await db.scalars(select(MenuItem).where(MenuItem.restaurant_id == payload.restaurant_id))
+    )
+    by_id = {m.id: m for m in menu}
+    by_name = {m.name.casefold(): m for m in menu}
+
     total = Decimal("0.00")
-    serialized_items: list[dict[str, Any]] = []
+    serialized: list[dict[str, Any]] = []
     for item in payload.items:
-        unit_price = item.unit_price.quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
-        total += unit_price * item.qty
-        serialized_items.append(
-            {
-                "name": item.name,
-                "qty": item.qty,
-                "unit_price": format(unit_price, "f"),
-            }
-        )
-    return total.quantize(Decimal("0.01"), rounding=ROUND_HALF_UP), serialized_items
+        label = item.name or str(item.menu_item_id)
+        if menu:
+            listed = (
+                by_id.get(item.menu_item_id)
+                if item.menu_item_id is not None
+                else by_name.get(item.name.casefold())
+            )
+            if listed is None or not listed.available:
+                raise AppError(
+                    status_code=status.HTTP_409_CONFLICT,
+                    code="ITEM_UNAVAILABLE",
+                    message=f"'{label}' is not available at this restaurant",
+                )
+            if item.unit_price is not None and item.unit_price != listed.price:
+                raise AppError(
+                    status_code=status.HTTP_409_CONFLICT,
+                    code="PRICE_MISMATCH",
+                    message=f"The price of '{listed.name}' is {listed.price}",
+                    details={"item": listed.name, "current_price": float(listed.price)},
+                )
+            name, price = listed.name, listed.price
+        elif settings.enable_eval_hooks and item.name and item.unit_price is not None:
+            # Restaurants from the evaluation hook have no menu, and the brief gives tests
+            # no way to create one, so only there do we take the price from the request.
+            name, price = item.name, item.unit_price.quantize(Decimal("0.01"))
+        else:
+            raise AppError(
+                status_code=status.HTTP_409_CONFLICT,
+                code="ITEM_UNAVAILABLE",
+                message=f"'{label}' is not available at this restaurant",
+            )
+        total += price * item.qty
+        serialized.append({"name": name, "qty": item.qty, "unit_price": format(price, "f")})
+    return total.quantize(Decimal("0.01"), rounding=ROUND_HALF_UP), serialized
 
 
-def _compute_request_hash(
-    restaurant_id: UUID,
-    serialized_items: list[dict[str, Any]],
-    dropoff_lat: float,
-    dropoff_lng: float,
-) -> str:
-    """Fingerprint the canonical order request with SHA-256.
+def _compute_request_hash(payload: CreateOrderRequest) -> str:
+    """Fingerprint the order request, as the client sent it, with SHA-256.
 
     Why store this hash alongside idempotency_key:
     - Same key + same hash means a safe network retry -> return the original order.
     - Same key + different hash means the caller reused a key for a different cart
       -> reject with 409 instead of silently returning the wrong order.
-    sort_keys=True and compact separators ensure identical payloads always produce
-    the exact same hash regardless of JSON key ordering or whitespace.
+    Menu prices are left out on purpose: a retry sent after a price change is still the
+    same request and must return the original order.
     """
-    canonical = json.dumps(
-        {
-            "restaurant_id": str(restaurant_id),
-            "items": serialized_items,
-            "dropoff_lat": dropoff_lat,
-            "dropoff_lng": dropoff_lng,
-        },
-        sort_keys=True,
-        separators=(",", ":"),
-    )
+    canonical = json.dumps(payload.model_dump(mode="json"), sort_keys=True, separators=(",", ":"))
     return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
 
 
@@ -208,6 +226,15 @@ async def create_order(
             message="Idempotency-Key must be at most 128 characters",
         )
 
+    request_hash = _compute_request_hash(payload)
+
+    # Fast path for sequential retries: avoids creating a wasted unique-violation
+    # error in Postgres logs when the first request already finished earlier.
+    existing = await _get_by_idempotency_key(db, current.id, clean_key)
+    if existing is not None:
+        response.status_code = status.HTTP_200_OK
+        return _resolve_existing_order(existing, request_hash)
+
     # Confirm restaurant_id points to a real restaurant row (not a missing ID or a customer).
     restaurant_result = await db.execute(
         select(Actor).where(
@@ -239,27 +266,13 @@ async def create_order(
         dropoff_lat = customer.lat
         dropoff_lng = customer.lng
 
-    total, serialized_items = _compute_total_and_items(payload)
+    total, serialized_items = await _price_items(db, payload)
     if total > MAX_ORDER_TOTAL:
         raise AppError(
             status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
             code="VALIDATION_ERROR",
             message=f"Order total must not exceed {MAX_ORDER_TOTAL}",
         )
-    request_hash = _compute_request_hash(
-        payload.restaurant_id,
-        serialized_items,
-        dropoff_lat,
-        dropoff_lng,
-    )
-
-    # Fast path for sequential retries: avoids creating a wasted unique-violation
-    # error in Postgres logs when the first request already finished earlier.
-    existing = await _get_by_idempotency_key(db, current.id, clean_key)
-    if existing is not None:
-        response.status_code = status.HTTP_200_OK
-        return _resolve_existing_order(existing, request_hash)
-
     order = Order(
         customer_id=current.id,
         restaurant_id=payload.restaurant_id,
@@ -429,7 +442,23 @@ async def update_order_status(
     return _to_order_out(order)
 
 
-@router.get("/{order_id}/track")
+@router.get(
+    "/{order_id}/track",
+    response_class=StreamingResponse,
+    responses={
+        200: {
+            "description": "Events `snapshot`, then `status` and `location`, each with JSON data.",
+            "content": {
+                "text/event-stream": {
+                    "example": 'event: location\ndata: {"order_id":"...","status":"PICKED_UP",'
+                    '"rider_id":"...","rider_location":{"lat":12.97,"lng":77.59},'
+                    '"eta_seconds":270,"remaining_km":1.88,"eta_target":"dropoff",'
+                    '"timestamp":"2026-12-25T10:00:00+00:00"}\n\n'
+                }
+            },
+        }
+    },
+)
 async def track_order(
     order_id: UUID,
     request: Request,

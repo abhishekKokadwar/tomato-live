@@ -1,31 +1,48 @@
 from datetime import datetime
 from decimal import Decimal
+from typing import Annotated
 from uuid import UUID
 
-from pydantic import AliasChoices, BaseModel, Field, field_validator
+from pydantic import AfterValidator, AliasChoices, BaseModel, Field, model_validator
 
 from app.models.order import OrderStatus, PaymentStatus
 from app.schemas.eval import LatLng
 
 
+def _clean_name(value: str) -> str:
+    cleaned = value.strip()
+    if not cleaned or "\x00" in cleaned:
+        raise ValueError("item name must not be blank")
+    return cleaned
+
+
+ItemName = Annotated[str, Field(min_length=1, max_length=120), AfterValidator(_clean_name)]
+
+
 class OrderItemIn(BaseModel):
+    """Name an item by `menu_item_id` or `name`. The price comes from the restaurant's menu.
+
+    `unit_price` is what the customer was shown: if it no longer matches the menu, the
+    order is rejected rather than charged differently.
+    """
+
     # The brief does not fix the item shape, so the common spellings are accepted too.
-    name: str = Field(min_length=1, max_length=120)
+    menu_item_id: UUID | None = None
+    name: ItemName | None = None
     qty: int = Field(ge=1, le=100, validation_alias=AliasChoices("qty", "quantity"))
-    unit_price: Decimal = Field(
+    unit_price: Decimal | None = Field(
+        default=None,
         gt=0,
         max_digits=10,
         decimal_places=2,
         validation_alias=AliasChoices("unit_price", "price"),
     )
 
-    @field_validator("name")
-    @classmethod
-    def strip_name(cls, value: str) -> str:
-        cleaned = value.strip()
-        if not cleaned or "\x00" in cleaned:
-            raise ValueError("item name must not be blank")
-        return cleaned
+    @model_validator(mode="after")
+    def needs_id_or_name(self) -> "OrderItemIn":
+        if self.menu_item_id is None and self.name is None:
+            raise ValueError("each item needs menu_item_id or name")
+        return self
 
 
 class CreateOrderRequest(BaseModel):

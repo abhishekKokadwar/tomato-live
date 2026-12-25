@@ -14,10 +14,10 @@ from fastapi.responses import JSONResponse, RedirectResponse
 from redis.asyncio import Redis
 
 from app.core.config import settings
-from app.core.errors import register_exception_handlers
+from app.core.errors import ERROR_RESPONSES, register_exception_handlers
 from app.infra.db import SessionLocal, check_postgres, dispose_engine
 from app.infra.redis_client import check_redis, create_redis_client, get_redis
-from app.routers import auth, eval as eval_router, orders, payments, riders, support
+from app.routers import auth, eval as eval_router, menu, orders, payments, riders, support
 from app.workers.dispatch_worker import run_dispatch_loop
 
 
@@ -49,8 +49,18 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
 
 app = FastAPI(
     title=settings.app_name,
-    version="0.1.0",
+    version="1.0.0",
+    description=(
+        "Order dispatch and live tracking.\n\n"
+        "**Try it:** log in with `POST /api/auth/login` (demo accounts are in the README), "
+        "then paste the `token` into **Authorize**.\n\n"
+        "**Order flow:** customer creates an order, the payment webhook confirms it, the "
+        "restaurant moves it to `ACCEPTED` and `READY`, the nearest rider gets an offer, "
+        "accepts, then moves it to `PICKED_UP` and `DELIVERED`.\n\n"
+        "**Errors** always look like `{\"error\": {\"code\", \"message\", \"details\"}}`."
+    ),
     lifespan=lifespan,
+    responses=ERROR_RESPONSES,
 )
 
 # Register global exception handlers BEFORE traffic arrives so every error
@@ -61,6 +71,7 @@ register_exception_handlers(app)
 # Plug in each feature module's HTTP routes. Each router owns one URL prefix.
 app.include_router(auth.router)         # /api/auth/*     (M1: register, login, me)
 app.include_router(eval_router.router)  # /api/eval/*     (eval hook, gated by env flag)
+app.include_router(menu.router)         # /api/restaurants/* (menus and prices)
 app.include_router(orders.router)       # /api/orders/*   (M2: create, get, status)
 app.include_router(payments.router)     # /api/payments/* (M6: signed payment webhook)
 app.include_router(riders.router)       # /api/riders/*   (M3/M4: locations, offers, accept)

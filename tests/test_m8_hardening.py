@@ -256,7 +256,7 @@ async def test_rate_limit_returns_429_with_retry_after_live(monkeypatch) -> None
 
 async def test_llm_reply_naming_two_statuses_is_rejected_unit(monkeypatch) -> None:
     """Containing the real status is not enough if the reply also claims another one."""
-    monkeypatch.setattr(settings, "openai_api_key", "sk-test-fake-key")
+    monkeypatch.setattr(settings, "llm_api_key", "sk-test-fake-key")
     replies = iter(["It is READY, in fact already DELIVERED.", "It is READY, delivered soon."])
 
     class FakeResponse:
@@ -278,3 +278,71 @@ async def test_llm_reply_naming_two_statuses_is_rejected_unit(monkeypatch) -> No
 
     assert await ask() is None
     assert await ask() == "It is READY, delivered soon."
+
+
+async def test_prices_come_from_the_menu_live(live_env, monkeypatch) -> None:  # noqa: F811
+    """The menu decides the price; tampered, sold-out, and unknown items are refused."""
+    restaurant, _, (order,) = await _seed(
+        live_env, lat=70.0, rider_lngs=[], orders=1, now=datetime.now(UTC)
+    )
+    *_, order_ids, _ = live_env
+    customer = _auth(order.customer_id, ActorRole.CUSTOMER)
+    owner = _auth(restaurant.id, ActorRole.RESTAURANT)
+    menu_url = f"/api/restaurants/{restaurant.id}/menu"
+
+    async with lifespan(app), _client() as client:
+
+        async def put_menu(headers, *items):
+            return await client.put(menu_url, json={"items": list(items)}, headers=headers)
+
+        async def buy(key=None, **item):
+            resp = await client.post(
+                "/api/orders",
+                json={"restaurant_id": str(restaurant.id), "items": [{"qty": 2, **item}]},
+                headers={**customer, "Idempotency-Key": key or uuid.uuid4().hex},
+            )
+            if resp.status_code == 201:
+                order_ids.append(uuid.UUID(resp.json()["id"]))
+            return resp
+
+        # No menu yet: refused unless the evaluation hooks are on.
+        monkeypatch.setattr(settings, "enable_eval_hooks", False)
+        assert (await buy(name="Dosa", unit_price="1.00")).status_code == 409
+        monkeypatch.setattr(settings, "enable_eval_hooks", True)
+        assert (await buy(name="Dosa", unit_price="1.00")).status_code == 201
+
+        dosa = {"name": "Dosa", "price": "120.50"}
+        stranger = _auth(uuid.uuid4(), ActorRole.RESTAURANT)
+        assert (await put_menu(customer, dosa)).status_code == 403
+        assert (await put_menu(stranger, dosa)).status_code == 403
+        assert (await put_menu(owner, dosa, dosa)).status_code == 422
+        created = await put_menu(owner, dosa, {"name": "Vada", "price": "40", "available": False})
+        assert created.status_code == 200
+        dosa_id = created.json()["items"][0]["id"]
+
+        first = await buy(key="menu-key", name="dosa")
+        assert (first.status_code, first.json()["total"]) == (201, 241.0)
+        assert (await buy(menu_item_id=dosa_id, unit_price="120.50")).status_code == 201
+        tampered = await buy(name="Dosa", unit_price="1.00")
+        assert tampered.json()["error"]["code"] == "PRICE_MISMATCH"
+        for name in ("Vada", "Pizza"):
+            refused = await buy(name=name, unit_price="40.00")
+            assert refused.json()["error"]["code"] == "ITEM_UNAVAILABLE"
+        assert (await buy()).status_code == 422  # Neither an id nor a name.
+
+        # After a price change, the item keeps its id and a retry still finds its order.
+        changed = await put_menu(owner, {"name": "Dosa", "price": "130"})
+        assert [(i["id"], i["price"]) for i in changed.json()["items"]] == [(dosa_id, 130.0)]
+        retry = await buy(key="menu-key", name="dosa")
+        assert (retry.status_code, retry.json()["id"]) == (200, first.json()["id"])
+        assert retry.json()["total"] == 241.0
+
+
+def test_docs_describe_the_real_errors_and_webhook_body_unit() -> None:
+    spec = app.openapi()
+    for path in spec["paths"].values():
+        for operation in path.values():
+            schema = operation["responses"]["422"]["content"]["application/json"]["schema"]
+            assert schema["$ref"].endswith("/ErrorResponse")
+    webhook = spec["paths"]["/api/payments/webhook"]["post"]["requestBody"]["content"]
+    assert set(webhook["application/json"]["schema"]["properties"]) == {"id", "type", "data"}

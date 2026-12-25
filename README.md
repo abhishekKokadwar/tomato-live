@@ -6,7 +6,7 @@
 
 Tomato Live is a FastAPI, PostgreSQL, and Redis backend for order dispatch and live delivery tracking. No order goes to two riders, no rider exceeds capacity, forged or replayed payment webhooks are rejected, and customers watch rider movement and ETA live over Server-Sent Events (SSE).
 
-Interactive API docs are served at `/docs` once the server is running.
+**Live:** https://15-252-52-209.sslip.io (opens the interactive API docs)
 
 ## Feature status
 
@@ -18,7 +18,7 @@ Interactive API docs are served at `/docs` once the server is running.
 | M4 Dispatch, 30s offers, safe in parallel | Done | `app/services/dispatch.py`, `app/workers/` |
 | M5 Live tracking (SSE) with ETA | Done | `app/services/tracking.py` |
 | M6 Signed, idempotent payment webhook | Done | `app/routers/payments.py` |
-| M7 Grounded support answers, delay reasons | Done (LLM phrasing needs `OPENAI_API_KEY`) | `app/services/support.py` |
+| M7 Grounded support answers, delay reasons | Done (Gemini words the answer when `LLM_API_KEY` is set) | `app/services/support.py` |
 | G1 Dispatch race tests | Done | `tests/test_m5_dispatch.py`, `tests/test_m8_hardening.py` |
 | G2 Simulator | Done | `scripts/simulate.py` |
 | Bonus: batching, surge-aware dispatch, rate limiting | Done | see [Bonus features](#8-bonus-features) |
@@ -95,7 +95,7 @@ One `actors` table covers `customer`, `restaurant`, `rider`, and `admin` using `
 ```
 
 ### 2. Order state machine and idempotency
-Orders follow `PLACED -> ACCEPTED -> READY -> PICKED_UP -> DELIVERED`, with `CANCELLED` allowed before `PICKED_UP` (customers cannot self-cancel once `READY`; restaurants and admins still can). Totals are computed server-side using Python `Decimal` and stored as `NUMERIC(10, 2)`. `UNIQUE (customer_id, idempotency_key)` plus a SHA-256 `request_hash` ensures concurrent retries return the original order (`200`) instead of creating duplicates, while reusing a key with a changed cart returns `409`. Status updates serialize under `SELECT ... FOR UPDATE`.
+Orders follow `PLACED -> ACCEPTED -> READY -> PICKED_UP -> DELIVERED`, with `CANCELLED` allowed before `PICKED_UP` (customers cannot self-cancel once `READY`; restaurants and admins still can). Prices come from the restaurant's menu, never from the customer: a stale or tampered `unit_price` gets `409 PRICE_MISMATCH`. Totals are computed server-side using Python `Decimal` and stored as `NUMERIC(10, 2)`. `UNIQUE (customer_id, idempotency_key)` plus a SHA-256 `request_hash` ensures concurrent retries return the original order (`200`) instead of creating duplicates, while reusing a key with a changed cart returns `409`. Status updates serialize under `SELECT ... FOR UPDATE`.
 
 ### 3. Payment webhook verification and deduplication
 `POST /api/payments/webhook` reads exact raw request bytes (`await request.body()`) before JSON parsing, verifies `X-Signature: t=<unix>,v1=<hex HMAC-SHA256(secret, "<t>.<raw body>")>` with `hmac.compare_digest()`, rejects timestamps outside a 300-second replay window, and fails closed (`500`) if `PAYMENT_WEBHOOK_SECRET` is empty. Inside the order row lock, `payment_events.event_id` (primary key) guarantees each event runs once; valid duplicates return `200 {"status": "duplicate"}` so providers stop retrying. Mismatched amounts return `400`, late `payment.failed` events never downgrade `SUCCEEDED`, and restaurants can only `ACCEPT` after payment succeeds.
@@ -115,7 +115,7 @@ Accepting at second 31 marks the offer `EXPIRED`, releases the reserved slot imm
 `GET /api/orders/:id/track` verifies ownership, **subscribes to Redis Pub/Sub before building the snapshot** (preventing missed events mid-setup), refreshes the Redis route cache, and calls `await db.close()` before streaming so open viewers hold zero PostgreSQL connections. A rider with `capacity = 2` fans out one 5-second ping to every order in `rider:{id}:active_orders`, each with its own Haversine road-adjusted ETA (`pickup_then_dropoff` while `READY`, `dropoff` while `PICKED_UP`). Streams send `: keepalive` comments every 15s and close cleanly on `DELIVERED` or `CANCELLED`.
 
 ### 7. Grounded AI support and ops delay classification
-`POST /api/support/ask` runs four real tools before composing any answer: `get_order_status`, `get_dispatch_history`, `get_rider_eta`, and `classify_delay_reason`. Ownership is enforced inside the tool layer (`403`) before any order data enters an answer or prompt. Responses include the full `tool_calls` trace and deterministic ops labels such as `PAYMENT_PENDING`, `OFFER_TIMED_OUT`, `NO_RIDER_AVAILABLE`, `KITCHEN_PREP_DELAY`, and `RIDER_SIGNAL_LOST`. When `OPENAI_API_KEY` is set, the LLM only phrases verified tool JSONs and falls back to the deterministic answer if the call fails or drops the real status. Admins also get `GET /api/support/ops/delays`.
+`POST /api/support/ask` runs four real tools before composing any answer: `get_order_status`, `get_dispatch_history`, `get_rider_eta`, and `classify_delay_reason`. Ownership is enforced inside the tool layer (`403`) before any order data enters an answer or prompt. Responses include the full `tool_calls` trace and deterministic ops labels such as `PAYMENT_PENDING`, `OFFER_TIMED_OUT`, `NO_RIDER_AVAILABLE`, `KITCHEN_PREP_DELAY`, and `RIDER_SIGNAL_LOST`. When `LLM_API_KEY` is set, the LLM (Gemini by default) only phrases verified tool JSONs and falls back to the deterministic answer if the call fails or drops the real status. Admins also get `GET /api/support/ops/delays`.
 
 ### 8. Bonus features
 - **Batching:** a rider already heading to the same restaurant, whose other dropoff is within 2 km, is preferred over a slightly closer rider. The accept response shows `"assignment_reason": "BATCHED"`.
@@ -133,6 +133,8 @@ Accepting at second 31 marks the offer `EXPIRED`, releases the reserved slot imm
 | `POST` | `/api/auth/login` | Public | Issues HS256 JWT (identical `401` on wrong email or password) |
 | `GET` | `/api/auth/me` | Any role | Returns current actor profile from Postgres |
 | `POST` | `/api/eval/actors` | Env flag | Eval hook gated by `ENABLE_EVAL_HOOKS` (returns `404` when off) |
+| `GET` | `/api/restaurants/:id/menu` | Public | Lists a restaurant's items and prices |
+| `PUT` | `/api/restaurants/:id/menu` | Owning `restaurant` / `admin` | Replaces the menu |
 | `POST` | `/api/orders` | `customer` | Creates order (`Idempotency-Key` header required) |
 | `GET` | `/api/orders/:id` | Participant / `admin` | Fetches order JSON including `id`, `status`, and `total` |
 | `POST` | `/api/orders/:id/status` | Owner / assigned / `admin` | Advances order state machine under row lock |
@@ -159,8 +161,8 @@ app/
 ├── services/              # Pure domain & infra logic (state, HMAC, geo, dispatch, ETA, support)
 ├── routers/               # Thin HTTP endpoints
 └── workers/               # Standalone or in-process dispatch worker loop
-alembic/versions/          # Migrations 0001 through 0005
-tests/                     # Unit and live Docker integration tests (45 total)
+alembic/versions/          # Migrations 0001 through 0006
+tests/                     # Unit and live Docker integration tests (47 total)
 scripts/                   # Load simulator, live contract check, demo logins
 Dockerfile, docker-compose.prod.yml   # Production stack
 ARCHITECTURE.md            # Diagram, data model, trade-offs, failure cases
@@ -188,7 +190,7 @@ Copy `.env.example` to `.env` and set values as needed:
 - `JWT_SECRET` (must be unique and >= 32 chars when `APP_ENV=production`)
 - `ENABLE_EVAL_HOOKS` (`false` by default; set `true` for automated evaluation)
 - `PAYMENT_WEBHOOK_SECRET` (empty by default; set `whsec_aiopen_r2_test` for evaluation)
-- `OPENAI_API_KEY` (optional; deterministic grounded fallback runs when unset)
+- `LLM_API_KEY` (optional, a [Gemini API key](https://aistudio.google.com/apikey); template answers are used when unset)
 
 ### 3. Run migrations and start the API
 ```powershell
@@ -224,7 +226,7 @@ docker compose -f docker-compose.prod.yml up -d --build --wait
 docker compose -f docker-compose.prod.yml exec api python -m scripts.seed_demo
 ```
 
-Migrations run on start, and containers restart after a reboot. `ENABLE_EVAL_HOOKS` lets anyone create test actors, so leave it off outside an evaluation.
+Migrations run on start, and containers restart after a reboot. `ENABLE_EVAL_HOOKS` lets anyone create test actors and lets restaurants without a menu take orders priced by the request, because the evaluation tests have no way to create a menu. Leave it off outside an evaluation.
 
 Verify a deployment from anywhere (about 40 seconds, covers the contract and every bonus feature):
 
@@ -240,10 +242,10 @@ uv run python scripts/check_live.py --base-url https://your-domain.example.com -
 uv run pytest -v
 ```
 
-Latest verified run against Docker PostgreSQL 16 (`localhost:5433`) and Redis 7 (`localhost:6379`) with migrations `0001` through `0005`:
+Latest verified run against Docker PostgreSQL 16 (`localhost:5433`) and Redis 7 (`localhost:6379`) with migrations `0001` through `0006`:
 
 ```text
-45 passed
+47 passed
 ```
 
 Coverage includes:
@@ -276,20 +278,20 @@ Errors:                  0
 Result:                  PASS
 ```
 
-Of the 2.53s, orders wait 0.91s on average for an offer (p95 2.40s); the rest is simulated riders polling. Running the API directly on Windows against Docker Desktop is far slower and can drop connections, because of Docker Desktop's port forwarding. Use the containers for load tests.
+On the live server, orders in the same test waited 0.21s on average for an offer (p95 0.38s).
+
+Of the 2.53s above, orders wait 0.91s on average for an offer (p95 2.40s); the rest is simulated riders polling. Running the API directly on Windows against Docker Desktop is far slower and can drop connections, because of Docker Desktop's port forwarding. Use the containers for load tests.
 
 ---
 
 ## Limitations and Honest Caveats
 
-- **No menu price catalog:** `POST /api/orders` verifies the restaurant exists and computes `total` server-side with `Decimal`, but item `unit_price` currently comes from the request payload rather than a server-side menu table.
 - **ETA is geometric, not traffic-aware:** Haversine distance times `1.25` at `25 km/h` ignores live traffic, road closures, and restaurant prep time. For a batched pair, the second customer's ETA does not include the stop at the first.
 - **Inline Redis pruning:** `find_nearest_online_riders()` prunes stale riders on each lookup; at 100k+ riders, pruning should move to a periodic background job and Redis should shard by city.
 - **SSE Pub/Sub connections:** Each active SSE watcher currently opens one Redis Pub/Sub subscription; very high concurrency should share one subscription per order inside each API worker.
 - **Single host:** the live deployment has no failover, and its database is not backed up. Managed PostgreSQL and Redis are the next step.
 - **LLM guard covers statuses only:** a reply that omits the real status or names another one is replaced by the deterministic answer. A wrong number in otherwise correct text would not be caught.
 - **Minimal observability:** `/health` and worker exception logging are present; structured JSON logs, request IDs, Prometheus metrics, and tracing are not yet added.
-- **Login timing nuance:** Login returns an identical `401` message for unknown emails and wrong passwords, though Argon2 verification only runs when the email exists.
 
 ---
 
@@ -297,5 +299,5 @@ Of the 2.53s, orders wait 0.91s on average for an offer (p95 2.40s); the rest is
 
 | Date | Tool | Used for | How it was checked |
 | --- | --- | --- | --- |
-| 22 Dec 2026 | To be added by the author | First three commits | To be added by the author |
-| 25 Dec 2026 | Claude Code (Claude Opus 5.6) | Reviewed the code against the brief. Wrote the batching, surge, and rate limiting features, the dispatch concurrency change, the edge-case fixes, their tests, `scripts/check_live.py`, the container setup, and these docs | 45 tests; the new tests were confirmed to fail with the fixes removed; load simulator before and after; full contract check on the production stack |
+| 22 Dec 2026 | Antigravity and Claude Code | Development and debugging of the first version | 35 tests, the load simulator, and GitHub Actions |
+| 25 Dec 2026 | Claude Code (Claude Opus 5.6) | Reviewed the code against the brief. Wrote the batching, surge, rate limiting, and menu features, the dispatch concurrency change, the edge-case fixes, their tests, `scripts/check_live.py`, the container setup, and these docs | 47 tests; the new tests were confirmed to fail with the fixes removed; load simulator before and after; full contract check on the live deployment |

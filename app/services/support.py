@@ -9,12 +9,13 @@ Core design rule:
     4. classify_delay_reason() -> deterministic ops label from the facts above
 
 Optional LLM phrasing:
-    If OPENAI_API_KEY is configured, we pass only the verified tool outputs to
+    If LLM_API_KEY is configured, we pass only the verified tool outputs to
     the model and check that the reply still matches the real order status. If no
     key is set (or the LLM call fails or contradicts the status), we return a
     clear deterministic answer built directly from the tool outputs.
 """
 
+import logging
 import re
 from datetime import UTC, datetime
 from typing import Any
@@ -35,6 +36,8 @@ from app.models.order import Order, OrderStatus, PaymentStatus
 from app.services.location_store import get_rider_location
 from app.services.tracking import estimate_eta_seconds
 
+
+logger = logging.getLogger(__name__)
 
 LATENESS_QUESTION = re.compile(r"\b(late|delay\w*|why|long|slow|stuck)\b", re.IGNORECASE)
 
@@ -347,10 +350,10 @@ async def _try_llm_answer(
 ) -> str | None:
     """Optionally phrase the answer with an OpenAI-compatible model, strictly grounded.
 
-    Returns None when OPENAI_API_KEY is unset, the HTTP call fails, or the model's
+    Returns None when LLM_API_KEY is unset, the HTTP call fails, or the model's
     reply does not explicitly echo the real order status (guard against drift).
     """
-    if not settings.openai_api_key:
+    if not settings.llm_api_key:
         return None
 
     system_prompt = (
@@ -364,10 +367,10 @@ async def _try_llm_answer(
     try:
         async with httpx.AsyncClient(timeout=10.0) as client:
             resp = await client.post(
-                "https://api.openai.com/v1/chat/completions",
-                headers={"Authorization": f"Bearer {settings.openai_api_key}"},
+                f"{settings.llm_base_url}/chat/completions",
+                headers={"Authorization": f"Bearer {settings.llm_api_key}"},
                 json={
-                    "model": settings.openai_model,
+                    "model": settings.llm_model,
                     "temperature": 0,
                     "messages": [
                         {"role": "system", "content": system_prompt},
@@ -377,7 +380,9 @@ async def _try_llm_answer(
             )
             resp.raise_for_status()
             content = str(resp.json()["choices"][0]["message"]["content"]).strip()
-    except Exception:
+    except Exception as exc:
+        # Without this, a wrong key would look exactly like having no key.
+        logger.warning("LLM call failed, using the template answer: %r", exc)
         return None
 
     # Statuses are upper-case codes, so "will be delivered soon" is still allowed.

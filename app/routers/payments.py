@@ -36,7 +36,36 @@ def _quantize_money(value: Decimal) -> Decimal:
     return Decimal(value).quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
 
 
-@router.post("/webhook", response_model=PaymentWebhookResponse)
+@router.post(
+    "/webhook",
+    response_model=PaymentWebhookResponse,
+    # The handler reads raw bytes to check the signature, so the body is documented by hand.
+    openapi_extra={
+        "requestBody": {
+            "required": True,
+            "content": {
+                "application/json": {
+                    "schema": {
+                        "type": "object",
+                        "required": ["id", "type", "data"],
+                        "properties": {
+                            "id": {"type": "string"},
+                            "type": {"type": "string", "example": "payment.succeeded"},
+                            "data": {
+                                "type": "object",
+                                "required": ["order_id", "amount"],
+                                "properties": {
+                                    "order_id": {"type": "string", "format": "uuid"},
+                                    "amount": {"type": "number", "example": 250.5},
+                                },
+                            },
+                        },
+                    }
+                }
+            },
+        }
+    },
+)
 async def payment_webhook(
     request: Request,
     x_signature: str | None = Header(default=None, alias="X-Signature"),

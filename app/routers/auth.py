@@ -23,6 +23,9 @@ router = APIRouter(prefix="/api/auth", tags=["auth"])
 auth_limit = Depends(limit_by_ip("auth", "rate_limit_auth_per_minute"))
 
 
+UNKNOWN_USER_HASH = hash_password("no account has this password")
+
+
 def _to_actor_out(actor: Actor) -> ActorOut:
     return ActorOut(
         id=actor.id,
@@ -78,13 +81,10 @@ async def login(
 ) -> AuthResponse:
     result = await db.execute(select(Actor).where(Actor.email == str(payload.email)))
     actor = result.scalar_one_or_none()
-    if actor is None or actor.password_hash is None:
-        raise AppError(
-            status_code=status.HTTP_401_UNAUTHORIZED,
-            code="INVALID_CREDENTIALS",
-            message="Invalid email or password",
-        )
-    if not verify_password(payload.password, actor.password_hash):
+    # Always verify against some hash, so timing does not reveal which emails exist.
+    stored_hash = actor.password_hash if actor and actor.password_hash else UNKNOWN_USER_HASH
+    password_ok = verify_password(payload.password, stored_hash)
+    if actor is None or actor.password_hash is None or not password_ok:
         raise AppError(
             status_code=status.HTTP_401_UNAUTHORIZED,
             code="INVALID_CREDENTIALS",

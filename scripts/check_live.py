@@ -133,6 +133,27 @@ async def check_idempotency_and_states(api: Api) -> None:
     await api.status(customer, order, "CANCELLED", expect=409)
 
 
+async def check_menu_prices(api: Api) -> None:
+    _, restaurant, (customer, _), _ = await api.actors(0)
+    path = f"/api/restaurants/{restaurant['id']}/menu"
+    items = [{"name": "Thali", "price": "180.25"}, {"name": "Kulfi", "price": "60", "available": False}]
+    await api.call("PUT", path, customer, 403, json={"items": items})
+    menu = await api.call("PUT", path, restaurant, json={"items": items})
+    thali = next(i["id"] for i in menu["items"] if i["name"] == "Thali")
+
+    async def order(expect, **item):
+        return await api.call(
+            "POST", "/api/orders", customer, expect,
+            headers={"Idempotency-Key": uuid.uuid4().hex},
+            json={"restaurant_id": restaurant["id"], "items": [{"qty": 2, **item}]},
+        )
+
+    assert (await order(201, menu_item_id=thali))["total"] == 360.5
+    await order(409, name="Thali", unit_price="1.00")  # Tampered price.
+    await order(409, name="Kulfi")  # Sold out.
+    await order(409, name="Not on the menu", unit_price="1.00")
+
+
 async def check_webhook(api: Api) -> None:
     _, restaurant, (customer, _), spot = await api.actors(0)
     order = await api.order(customer, restaurant, spot)
@@ -256,7 +277,7 @@ async def run(args: argparse.Namespace) -> int:
 
         await asyncio.gather(*map(one, (
             check_auth_and_errors, check_demo_logins, check_idempotency_and_states,
-            check_webhook, check_tracking_and_support, check_offer_timeout,
+            check_menu_prices, check_webhook, check_tracking_and_support, check_offer_timeout,
             check_bonus_batching, check_bonus_surge,
         )))
         await one(check_bonus_rate_limit)  # Last: it uses up this IP's login budget.

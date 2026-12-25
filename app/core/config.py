@@ -38,8 +38,10 @@ class Settings(BaseSettings):
     avg_rider_speed_kmh: float = 25.0
     road_distance_factor: float = 1.25
     sse_heartbeat_seconds: float = 15.0
-    openai_api_key: str = ""
-    openai_model: str = "gpt-4o-mini"
+    # Any provider with an OpenAI-style chat API works; the default is Google Gemini.
+    llm_api_key: str = ""
+    llm_base_url: str = "https://generativelanguage.googleapis.com/v1beta/openai"
+    llm_model: str = "gemini-3.5-flash-lite"
     support_accept_delay_minutes: int = 5
     support_prep_delay_minutes: int = 15
     support_total_delay_minutes: int = 45

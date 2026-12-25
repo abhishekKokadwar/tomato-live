@@ -95,7 +95,7 @@ def test_delay_classifier_and_answer_composer_unit() -> None:
 
 async def test_llm_guard_rejects_hallucinated_status_unit(monkeypatch: pytest.MonkeyPatch) -> None:
     """Unit test: LLM output that drops/invents status falls back to None (deterministic)."""
-    monkeypatch.setattr(settings, "openai_api_key", "sk-test-fake-key")
+    monkeypatch.setattr(settings, "llm_api_key", "sk-test-fake-key")
 
     class _FakeResp:
         def raise_for_status(self):
@@ -129,7 +129,7 @@ async def test_llm_guard_rejects_hallucinated_status_unit(monkeypatch: pytest.Mo
 
 @pytest.fixture
 async def live_env(monkeypatch: pytest.MonkeyPatch):
-    monkeypatch.setattr(settings, "openai_api_key", "")
+    monkeypatch.setattr(settings, "llm_api_key", "")
     test_engine = create_async_engine(settings.database_url, poolclass=NullPool)
     session_factory = async_sessionmaker(
         bind=test_engine,
