@@ -101,7 +101,7 @@ Orders follow `PLACED -> ACCEPTED -> READY -> PICKED_UP -> DELIVERED`, with `CAN
 `POST /api/payments/webhook` reads exact raw request bytes (`await request.body()`) before JSON parsing, verifies `X-Signature: t=<unix>,v1=<hex HMAC-SHA256(secret, "<t>.<raw body>")>` with `hmac.compare_digest()`, rejects timestamps outside a 300-second replay window, and fails closed (`500`) if `PAYMENT_WEBHOOK_SECRET` is empty. Inside the order row lock, `payment_events.event_id` (primary key) guarantees each event runs once; valid duplicates return `200 {"status": "duplicate"}` so providers stop retrying. Mismatched amounts return `400`, late `payment.failed` events never downgrade `SUCCEEDED`, and restaurants can only `ACCEPT` after payment succeeds.
 
 ### 4. Rider locations and 60-second offline cutoff
-`POST /api/riders/:id/location` writes only to Redis in a single `MULTI/EXEC` pipeline: `GEOADD riders:geo lng lat rider_id` and `ZADD riders:last_seen now rider_id`. Because Redis GEO has no per-member TTL, `riders:last_seen` tracks freshness per rider. Nearest-rider queries prune riders silent longer than 60 seconds from both keys, run `GEOSEARCH ... ASC WITHDIST`, and double-check timestamps in one `ZMSCORE` call.
+`POST /api/riders/:id/location` writes only to Redis in a single `MULTI/EXEC` pipeline: `GEOADD riders:geo lng lat rider_id` and `ZADD riders:last_seen now rider_id`. Because Redis GEO has no per-member TTL, `riders:last_seen` tracks freshness per rider. Nearest-rider queries first remove riders silent longer than 60 seconds from both keys in one atomic script, run `GEOSEARCH ... ASC WITHDIST`, and double-check timestamps in one `ZMSCORE` call.
 
 ### 5. Durable dispatch queue and concurrency safety
 Marking an order `READY` inserts a `dispatch_jobs` row in the **same PostgreSQL transaction**, eliminating the dual-write gap. Workers claim jobs FIFO with `FOR UPDATE SKIP LOCKED`, reserve rider capacity (`active_load += 1`) when creating a 30-second `PENDING` offer, and rotate to the next nearest online rider on expiry. Three database invariants back up the logic:
@@ -109,10 +109,10 @@ Marking an order `READY` inserts a `dispatch_jobs` row in the **same PostgreSQL 
 - `CHECK (active_load >= 0 AND active_load <= capacity)` on `actors`.
 - One global lock order across every endpoint and worker: `dispatch_jobs -> orders -> actors -> dispatch_offers`.
 
-Accepting at second 31 marks the offer `EXPIRED`, releases the reserved slot immediately, re-queues the job, and returns `409 OFFER_EXPIRED`. Cancelling a `READY` order or marking `DELIVERED` frees the rider slot in the same transaction.
+An accept that ties with the expiry sweep waits for the same lock and gets `409 OFFER_NOT_ACTIVE`. Accepting at second 31 marks the offer `EXPIRED`, releases the reserved slot immediately, re-queues the job, and returns `409 OFFER_EXPIRED`. Cancelling a `READY` order or marking `DELIVERED` frees the rider slot in the same transaction.
 
 ### 6. Live tracking (SSE) and ETA
-`GET /api/orders/:id/track` verifies ownership, **subscribes to Redis Pub/Sub before building the snapshot** (preventing missed events mid-setup), refreshes the Redis route cache, and calls `await db.close()` before streaming so open viewers hold zero PostgreSQL connections. A rider with `capacity = 2` fans out one 5-second ping to every order in `rider:{id}:active_orders`, each with its own Haversine road-adjusted ETA (`pickup_then_dropoff` while `READY`, `dropoff` while `PICKED_UP`). Streams send `: keepalive` comments every 15s and close cleanly on `DELIVERED` or `CANCELLED`.
+`GET /api/orders/:id/track` verifies ownership, **subscribes to Redis Pub/Sub before building the snapshot** (preventing missed events mid-setup), refreshes the Redis route cache, and calls `await db.close()` before streaming so open viewers hold zero PostgreSQL connections. A rider with `capacity = 2` fans out one 5-second ping to every order in `rider:{id}:active_orders`, each with its own ETA. The ETA follows the rider through every stop still ahead, adds 2 minutes per earlier stop, and allows for the usual traffic at that hour (`stops_before_yours` and `traffic_factor` show the reasoning). It is `null` once a rider has been silent for 60 seconds. Streams send `: keepalive` comments every 15s and close cleanly on `DELIVERED` or `CANCELLED`.
 
 ### 7. Grounded AI support and ops delay classification
 `POST /api/support/ask` runs four real tools before composing any answer: `get_order_status`, `get_dispatch_history`, `get_rider_eta`, and `classify_delay_reason`. Ownership is enforced inside the tool layer (`403`) before any order data enters an answer or prompt. Responses include the full `tool_calls` trace and deterministic ops labels such as `PAYMENT_PENDING`, `OFFER_TIMED_OUT`, `NO_RIDER_AVAILABLE`, `KITCHEN_PREP_DELAY`, and `RIDER_SIGNAL_LOST`. When `LLM_API_KEY` is set, the LLM (Gemini by default) only phrases verified tool JSONs and falls back to the deterministic answer if the call fails or drops the real status. Admins also get `GET /api/support/ops/delays`.
@@ -245,7 +245,7 @@ uv run pytest -v
 Latest verified run against Docker PostgreSQL 16 (`localhost:5433`) and Redis 7 (`localhost:6379`) with migrations `0001` through `0006`:
 
 ```text
-47 passed
+52 passed
 ```
 
 Coverage includes:
@@ -255,7 +255,8 @@ Coverage includes:
 - Webhook raw-byte HMAC, 1-space tampering, expired/future timestamps, missing secret fail-closed, amount mismatch, late `payment.failed`, 5-way concurrent duplicate replay returning `200`
 - Redis GEO nearest ordering, radius filtering, 60s offline pruning and recovery
 - Dispatch `READY -> offer -> accept -> DELIVERED`, accept at second 31 releasing slot immediately, 2-worker parallel race (10 orders, 4 riders x capacity 2 -> exact 8 offers, 0 double offers, 2 still waiting), cancel in `READY` releasing slot
-- Haversine ETA math, 2-order single-ping fan-out, live SSE `snapshot -> location -> DELIVERED` stream close
+- ETA countdown, extra stops, rush hour, and silent riders; 2-order single-ping fan-out, live SSE `snapshot -> location -> DELIVERED` stream close
+- Accept that waits behind the expiry sweep; ping that lands during an offline prune
 - Batching and surge preference, dispatch give-up and requeue, status change during SSE connect, `429` limits, inputs PostgreSQL or Redis cannot store
 - Grounded AI support tool traces, cross-customer `403`, `OFFER_TIMED_OUT`, `RIDER_SIGNAL_LOST`, LLM hallucination fallback, and admin `/api/support/ops/delays`
 
@@ -282,11 +283,19 @@ On the live server, orders in the same test waited 0.21s on average for an offer
 
 Of the 2.53s above, orders wait 0.91s on average for an offer (p95 2.40s); the rest is simulated riders polling. Running the API directly on Windows against Docker Desktop is far slower and can drop connections, because of Docker Desktop's port forwarding. Use the containers for load tests.
 
+### Measuring GPS ping throughput
+
+```powershell
+uv run python scripts/bench_locations.py --base-url http://127.0.0.1:8000
+```
+
+One API container with two processes on a laptop, sharing it with the benchmark, took about 700 authenticated pings per second, or 3,400 riders pinging every 5 seconds. A single ping took 2 ms. Redis alone took about 172,000 `GEOADD` writes per second, so the API is the limit, and adding API processes raises it.
+
 ---
 
 ## Limitations and Honest Caveats
 
-- **ETA is geometric, not traffic-aware:** Haversine distance times `1.25` at `25 km/h` ignores live traffic, road closures, and restaurant prep time. For a batched pair, the second customer's ETA does not include the stop at the first.
+- **ETA uses typical traffic, not live traffic:** the hourly factors are assumptions, so an accident or a closed road will not show. Distance is straight-line times `1.25`, not a road route. The rider is assumed to go to the nearest stop first.
 - **Inline Redis pruning:** `find_nearest_online_riders()` prunes stale riders on each lookup; at 100k+ riders, pruning should move to a periodic background job and Redis should shard by city.
 - **SSE Pub/Sub connections:** Each active SSE watcher currently opens one Redis Pub/Sub subscription; very high concurrency should share one subscription per order inside each API worker.
 - **Single host:** the live deployment has no failover, and its database is not backed up. Managed PostgreSQL and Redis are the next step.
@@ -300,4 +309,4 @@ Of the 2.53s above, orders wait 0.91s on average for an offer (p95 2.40s); the r
 | Date | Tool | Used for | How it was checked |
 | --- | --- | --- | --- |
 | 22 Dec 2026 | Antigravity and Claude Code | Development and debugging of the first version | 35 tests, the load simulator, and GitHub Actions |
-| 25 Dec 2026 | Claude Code (Claude Opus 5.6) | Reviewed the code against the brief. Wrote the batching, surge, rate limiting, and menu features, the dispatch concurrency change, the edge-case fixes, their tests, `scripts/check_live.py`, the container setup, and these docs | 47 tests; the new tests were confirmed to fail with the fixes removed; load simulator before and after; full contract check on the live deployment |
+| 25 Dec 2026 | Claude Code (Claude Opus 5.6) | Reviewed the code against the brief. Wrote the batching, surge, rate limiting, and menu features, the dispatch concurrency change, the edge-case fixes, their tests, `scripts/check_live.py`, the container setup, and these docs. A second review found and fixed the accept/expiry race and the offline prune race, and rebuilt the ETA | 52 tests; the new tests were confirmed to fail with the fixes removed; load simulator before and after; full contract check on the live deployment |

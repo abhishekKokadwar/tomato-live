@@ -324,7 +324,7 @@ async def run_simulation(args: argparse.Namespace) -> int:
     stop_event = asyncio.Event()
     started_at = time.monotonic()
 
-    limits = httpx.Limits(max_connections=args.concurrency + 20, max_keepalive_connections=50)
+    limits = httpx.Limits(max_connections=args.concurrency)  # Reuse them all: TLS is slow.
     async with httpx.AsyncClient(base_url=args.base_url, timeout=30.0, limits=limits) as client:
         health = await client.get("/health")
         if health.status_code != 200:
@@ -410,14 +410,19 @@ async def run_simulation(args: argparse.Namespace) -> int:
         # Cross-check final statuses from the real API for every created order.
         final_statuses: Counter[str] = Counter()
         assigned_riders: dict[str, str | None] = {}
-        for oid, meta in order_meta.items():
-            resp = await _request(
-                client,
-                sem,
-                "GET",
-                f"/api/orders/{oid}",
-                headers={"Authorization": f"Bearer {meta['customer_token']}"},
+        checks = await asyncio.gather(
+            *(
+                _request(
+                    client,
+                    sem,
+                    "GET",
+                    f"/api/orders/{oid}",
+                    headers={"Authorization": f"Bearer {meta['customer_token']}"},
+                )
+                for oid, meta in order_meta.items()
             )
+        )
+        for oid, resp in zip(order_meta, checks, strict=True):
             if resp.status_code == 200:
                 data = resp.json()
                 final_statuses[data["status"]] += 1

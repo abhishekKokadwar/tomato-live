@@ -85,7 +85,7 @@ erDiagram
 
 **What if a rider accepts after the timeout?** They get `409 OFFER_EXPIRED`. The same transaction releases their slot and requeues the order, so it moves on even if the expiry sweep has not run yet.
 
-**How do location writes scale?** A ping overwrites one entry in two Redis sorted sets in a single round trip, so storage grows with riders, not pings. 10,000 riders make 2,000 pings per second, within reach of one Redis node. Beyond that, split the keys by city, since dispatch never searches across cities.
+**How do location writes scale?** A ping overwrites one entry in two Redis sorted sets in a single round trip, so storage grows with riders, not pings. 10,000 riders make 2,000 pings per second. Measured on a laptop, one Redis took about 172,000 such writes per second and two API processes took about 700 full requests, so the API is the first limit: add processes. Much later, split the keys by city, since dispatch never searches across cities.
 
 ## Scale Target
 - 50,000 orders/day in one city (average ~0.6 orders/sec, peak bursts much higher).
@@ -254,7 +254,7 @@ erDiagram
    - Redis GEO members cannot have individual per-member TTLs. Running `EXPIRE riders:geo 60` would wipe all riders at once or never expire silent ones.
    - We pair `riders:geo` with `riders:last_seen` (`score = unix_timestamp`, `member = rider_id`).
    - Both keys are updated together in one Redis pipeline (`MULTI/EXEC`, 1 network round trip).
-   - On every nearest-rider query, we prune riders silent > 60 seconds from both keys (`ZRANGEBYSCORE` + `ZREM`), run `GEOSEARCH ... ASC WITHDIST`, and double-check returned timestamps with a single `ZMSCORE` call.
+   - On every nearest-rider query, we prune riders silent > 60 seconds from both keys in one atomic Lua script, run `GEOSEARCH ... ASC WITHDIST`, and double-check returned timestamps with a single `ZMSCORE` call.
 
 3. **Coordinate order safety**
    - Redis `GEOADD`, `GEOSEARCH`, and `GEOPOS` all use **`(longitude, latitude)`** order, opposite of `(lat, lng)` used in API JSON. All conversion lives in `app/services/location_store.py`.
@@ -272,6 +272,7 @@ erDiagram
 - Rider goes silent for more than 60 seconds -> pruned from `riders:last_seen` and `riders:geo`, excluded from `find_nearest_online_riders()`.
 - Silent rider resumes pinging -> re-added to both keys and immediately appears online again.
 - Rider goes stale right between pruning and `GEOSEARCH` -> caught by the `ZMSCORE` check before returning matches.
+- Silent rider pings again while a prune is running -> the prune is atomic, so the ping lands before or after it. As two round trips, it used to delete the fresh position and hide the rider until the next ping.
 
 ## Module 5 (M4): Async Dispatch Worker, Durable Queue, and Concurrency Safety
 
@@ -312,6 +313,7 @@ erDiagram
 - Two dispatch workers pick the same rider with 1 slot left -> `SELECT ... FOR UPDATE SKIP LOCKED` on `actors` lets only one reserve that slot; the other skips to the next rider.
 - Worker crashes mid-offer -> uncommitted Postgres transaction rolls back; committed offer expires after 30s and gets picked up by the next worker.
 - Rider accepts at second 31 -> rejected with `409 OFFER_EXPIRED`, slot released immediately, job re-queued to the next rider.
+- Rider accepts in the last milliseconds and has to wait behind the expiry sweep -> `409 OFFER_NOT_ACTIVE`. `accept_offer()` used to load the whole offer before locking, and SQLAlchemy kept that old copy, so the accept still went through after the slot was released and the rider could end up over capacity. It now reads only the two IDs it needs before locking.
 - Order cancelled in `READY` while an offer is pending -> offer marked `CANCELLED`, job marked `CANCELLED`, rider slot freed in the same transaction.
 - Rider delivers order (`PICKED_UP -> DELIVERED`) -> rider slot freed for the next order.
 
@@ -331,11 +333,13 @@ erDiagram
    - One rider ping publishes a separate `location` event with a tailored ETA to **every** active order channel in that rider's set.
    - Re-syncing route state when a client opens `/track` lets tracking self-heal even after a Redis restart.
 
-3. **ETA calculation (`app/services/tracking.py`)**
-   - Uses Haversine distance multiplied by `road_distance_factor` (default `1.25`) divided by `avg_rider_speed_kmh` (default `25.0`).
-   - While `READY` (rider assigned): sums `rider -> restaurant + restaurant -> customer` (`eta_target = "pickup_then_dropoff"`).
-   - While `PICKED_UP`: measures `rider -> customer` (`eta_target = "dropoff"`).
-   - Returns `null` when no rider GPS exists or once `DELIVERED`/`CANCELLED`.
+3. **ETA calculation (`plan_route()` in `app/services/tracking.py`)**
+   - Walks the rider through every stop still ahead, nearest first, collecting each order before delivering it. Each order's ETA is the time until its own dropoff.
+   - Driving time is Haversine distance x `1.25` (roads are not straight) at `25 km/h`, multiplied by the usual traffic for that hour. Each earlier stop adds 2 minutes of handover.
+   - Traffic is a table of 24 hourly factors, from `0.8` at night to `1.7` at 7 PM. Values slide between hours, so an ETA never jumps when the clock strikes. The table is an assumption, not measured data.
+   - Rejected for now: a live traffic API. It costs money per call, adds a dependency to every ping, and only changes one number in `plan_route()`. Averages from our own completed trips would be the cheaper next step.
+   - Events also carry `stops_before_yours` and `traffic_factor`, so an ETA can be explained.
+   - Returns `null` when the order is over, nobody is assigned, or the rider has been silent for 60 seconds. An old position would give a confident but wrong answer.
 
 ### Failure Cases Captured in M6
 - Customer temporarily disconnects and misses Pub/Sub messages -> reconnect immediately receives a fresh `snapshot` event from Postgres + Redis before live streaming resumes.

@@ -38,16 +38,7 @@ jobs:
 
       - name: Run pure unit tests (no DB or Redis required)
         run: |
-          uv run pytest -v \
-            tests/test_health.py \
-            tests/test_m1_auth_and_eval.py \
-            tests/test_m2_orders.py::test_state_machine_legal_and_illegal_transitions \
-            tests/test_m4_locations.py::test_location_endpoint_auth_and_validation_unit \
-            tests/test_m5_dispatch.py::test_offers_endpoint_blocks_cross_rider_and_wrong_role_unit \
-            tests/test_m6_tracking.py::test_haversine_eta_and_sse_formatting_unit \
-            tests/test_m7_support.py::test_delay_classifier_and_answer_composer_unit \
-            tests/test_m7_support.py::test_llm_guard_rejects_hallucinated_status_unit \
-            tests/test_m8_hardening.py::test_llm_reply_naming_two_statuses_is_rejected_unit
+          uv run pytest -v -k "(_unit or test_health or test_m1_auth or legal_and_illegal) and not live"
 
   integration:
     name: Integration tests and migrations
