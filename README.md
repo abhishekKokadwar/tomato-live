@@ -167,7 +167,7 @@ flowchart LR
     C -->|Yes| E["Reserve a slot, send a 30s offer"]
     E --> F{"Accepted in time?"}
     F -->|Yes| G["Rider assigned"]
-    F -->|No| H["Release the slot"] --> B
+    F -->|"No: release the slot"| B
 ```
 
 After 10 minutes without a rider, dispatch gives up and an admin can requeue the order.
