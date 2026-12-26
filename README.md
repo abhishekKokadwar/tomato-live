@@ -1,5 +1,7 @@
 # Tomato Live
 
+[![CI](https://github.com/abhishekKokadwar/tomato-live/actions/workflows/ci.yml/badge.svg)](https://github.com/abhishekKokadwar/tomato-live/actions/workflows/ci.yml)
+
 > **50,000 orders a day in one city.**
 > **Food turns `READY`. Two workers race for the same rider.**
 > **A customer taps "Place Order" twice on flaky 4G. A payment webhook replays ten seconds later.**
@@ -22,6 +24,27 @@ Tomato Live is a FastAPI, PostgreSQL, and Redis backend for order dispatch and l
 | G1 Dispatch race tests | Done | `tests/test_m5_dispatch.py`, `tests/test_m8_hardening.py` |
 | G2 Simulator | Done | `scripts/simulate.py` |
 | Bonus: batching, surge-aware dispatch, rate limiting | Done | see [Bonus features](#8-bonus-features) |
+
+## Try it live
+
+**In a browser**, at [the live API docs](https://15-252-52-209.sslip.io/docs):
+
+1. Run `POST /api/auth/login` as the customer below, copy the `token`, and paste it into **Authorize**.
+2. Run `POST /api/orders` with any `Idempotency-Key` and this body. Send it twice with the same key: you get the same order back.
+
+   ```json
+   {
+     "restaurant_id": "19ca84bd-14e4-461b-9c50-e11ab789252e",
+     "items": [{"name": "Masala Dosa", "qty": 1}]
+   }
+   ```
+3. Run `POST /api/support/ask` with `{"question": "Why is my order not moving?"}`. It should say the payment is pending.
+
+**The whole flow in about 40 seconds**: signed payments, dispatch, live tracking, support, and every bonus feature. Needs [`uv`](https://docs.astral.sh/uv/) and a clone of this repo:
+
+```bash
+uv run python scripts/check_live.py --base-url https://15-252-52-209.sslip.io --webhook-secret whsec_aiopen_r2_test
+```
 
 ## Test logins
 
@@ -247,7 +270,7 @@ docker compose -f docker-compose.prod.yml start api
 
 **Logs:** every request logs one JSON line with its ID, which is also returned as `X-Request-ID`. To follow one request: `docker compose -f docker-compose.prod.yml logs api | grep <id>`. Logs are capped at 30 MB per service.
 
-**Uptime:** a [scheduled GitHub Action](.github/workflows/uptime.yml) checks the live site and its certificate every hour, and GitHub emails the owner if it fails.
+**Uptime:** a [scheduled GitHub Action](.github/workflows/uptime.yml) checks the live site and its certificate, and GitHub emails the owner if it fails. It is scheduled hourly, but GitHub delays or skips scheduled runs: so far they have been 4 to 7 hours apart.
 
 Verify a deployment from anywhere (about 40 seconds, covers the contract and every bonus feature):
 
