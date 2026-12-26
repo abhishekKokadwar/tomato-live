@@ -10,7 +10,8 @@ COPY alembic alembic
 COPY app app
 COPY scripts scripts
 
-RUN useradd --system app
+# Readable by the app user even if the source was checked out with a strict umask.
+RUN useradd --system app && chmod -R a+rX alembic.ini alembic app scripts
 USER app
 EXPOSE 8000
 

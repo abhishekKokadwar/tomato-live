@@ -194,7 +194,7 @@ app/
 ├── routers/               # Thin HTTP endpoints
 └── workers/               # Standalone or in-process dispatch worker loop
 alembic/versions/          # Migrations 0001 through 0006
-tests/                     # Unit and live Docker integration tests (68 total)
+tests/                     # Unit and live Docker integration tests (124 total)
 scripts/                   # Load simulator, live contract check, demo logins
 Dockerfile, docker-compose.prod.yml   # Production stack
 ARCHITECTURE.md            # Diagram, data model, trade-offs, failure cases
@@ -289,7 +289,7 @@ uv run pytest -v
 Latest verified run against Docker PostgreSQL 16 (`localhost:5433`) and Redis 7 (`localhost:6379`) with migrations `0001` through `0006`:
 
 ```text
-68 passed
+124 passed
 ```
 
 Coverage includes:
@@ -306,7 +306,18 @@ Coverage includes:
 - AI support: tool calling, rejection of invented statuses and numbers, cross-customer `403`, cause of lateness, ops endpoints
 - Request IDs and JSON logs, including for a crash
 
-CI runs lint, unit tests, the full suite with migrations up and down, the simulator, and the live contract check. It fails below 90% coverage (now 92%)
+- The brief's contract: required endpoints, order fields, and tool names, plus all 36 status moves, legal and illegal
+
+Each layer catches a different kind of regression, and CI runs all of them on every push and pull request:
+
+| Layer | What it runs against | Command |
+| --- | --- | --- |
+| Lint and unit | Nothing: no database, no network | `uv run ruff check .` and `uv run pytest -m unit` |
+| Integration | Real PostgreSQL and Redis, with migrations up, down, and up again | `uv run pytest -m integration` |
+| End-to-end | The production stack from `docker-compose.prod.yml`: 100 riders and 300 orders, then the whole contract over HTTP | `scripts/simulate.py`, `scripts/check_live.py` |
+| Live | The deployed site: [load test](.github/workflows/live-load.yml) by hand, [uptime check](.github/workflows/uptime.yml) on a schedule | `gh workflow run "Live load test"` |
+
+CI fails below 90% coverage (now 94%)
 
 ### Running the load simulator (G2)
 
@@ -358,4 +369,4 @@ One API container with two processes on a laptop, sharing it with the benchmark,
 | Date | Tool | Used for | How it was checked |
 | --- | --- | --- | --- |
 | 22 Dec 2026 | Antigravity and Claude Code | Development and debugging of the first version | 35 tests, the load simulator, and GitHub Actions |
-| 25 Dec 2026 | Claude Code (Claude Opus 5.6) | Reviewed the code against the brief. Wrote the batching, surge, rate limiting, and menu features, the dispatch concurrency change, the edge-case fixes, their tests, `scripts/check_live.py`, the container setup, and these docs. A second review found and fixed the accept/expiry race and the offline prune race, and rebuilt the ETA. Later added LLM tool calling with a stricter guard, ops metrics, request logs, backups, and the uptime check, and compared free models with real calls | 68 tests; the new tests were confirmed to fail with the fixes removed; load simulator before and after; full contract check on the live deployment |
+| 25 Dec 2026 | Claude Code (Claude Opus 5.6) | Reviewed the code against the brief. Wrote the batching, surge, rate limiting, and menu features, the dispatch concurrency change, the edge-case fixes, their tests, `scripts/check_live.py`, the container setup, and these docs. A second review found and fixed the accept/expiry race and the offline prune race, and rebuilt the ETA. Later added LLM tool calling with a stricter guard, ops metrics, request logs, backups, and the uptime check, and compared free models with real calls. Added the contract tests and the production-stack CI job | 124 tests; the new tests were confirmed to fail with the fixes removed; load simulator before and after; full contract check on the live deployment |

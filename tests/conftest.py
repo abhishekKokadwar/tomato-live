@@ -10,6 +10,17 @@ import pytest
 from app.core.config import settings
 
 
+def pytest_collection_modifyitems(items: list[pytest.Item]) -> None:
+    """Mark each test "integration" if it needs PostgreSQL or Redis, else "unit".
+
+    A test that needs them says so with a live_* fixture or "_live" in its name. One that
+    forgets fails in the unit job, which has neither.
+    """
+    for item in items:
+        live = "_live" in item.originalname or {"live_db", "live_env"} & set(item.fixturenames)
+        item.add_marker("integration" if live else "unit")
+
+
 @pytest.fixture(autouse=True)
 def _disable_background_worker(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(settings, "enable_dispatch_worker", False)
