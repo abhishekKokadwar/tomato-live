@@ -43,3 +43,8 @@ concurrency = ["greenlet", "thread"]
 [tool.pytest.ini_options]
 asyncio_mode = "auto"
 testpaths = ["tests"]
+addopts = "--strict-markers"
+markers = [
+    "unit: needs no database or Redis (set in tests/conftest.py)",
+    "integration: needs PostgreSQL and Redis (set in tests/conftest.py)",
+]

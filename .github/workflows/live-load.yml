@@ -1,0 +1,32 @@
+name: Live load test
+
+# Started by hand, because it creates 300 orders on the live site:
+#   gh workflow run "Live load test"
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  load:
+    name: 100 riders and 300 orders in 2 minutes
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    env:
+      LIVE_URL: https://15-252-52-209.sslip.io
+      # Published in the brief so that anyone can sign test payments.
+      WEBHOOK_SECRET: whsec_aiopen_r2_test
+    steps:
+      - uses: actions/checkout@v7
+      - uses: astral-sh/setup-uv@v7
+        with:
+          python-version: "3.12"
+          enable-cache: true
+      - run: uv sync --locked
+      - name: Simulate the evaluation load
+        run: |
+          uv run python scripts/simulate.py --base-url "$LIVE_URL" --riders 100 --orders 300 \
+            --spread-seconds 120 --timeout-seconds 240 --webhook-secret "$WEBHOOK_SECRET"
+      - name: Check the whole contract
+        run: uv run python scripts/check_live.py --base-url "$LIVE_URL" --webhook-secret "$WEBHOOK_SECRET"

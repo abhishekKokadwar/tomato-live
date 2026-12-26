@@ -20,15 +20,15 @@ env:
 
 jobs:
   unit:
-    name: Unit tests
+    name: Lint and unit tests
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
 
       - name: Set up uv and Python
-        uses: astral-sh/setup-uv@v5
+        uses: astral-sh/setup-uv@v7
         with:
           python-version: ${{ env.PYTHON_VERSION }}
           enable-cache: true
@@ -39,9 +39,8 @@ jobs:
       - name: Lint
         run: uv run ruff check .
 
-      - name: Run pure unit tests (no DB or Redis required)
-        run: |
-          uv run pytest -v -k "(_unit or test_health or test_m1_auth or legal_and_illegal) and not live"
+      - name: Run unit tests (no DB or Redis here)
+        run: uv run pytest -v -m unit
 
   integration:
     name: Integration tests and migrations
@@ -72,10 +71,10 @@ jobs:
           --health-retries 10
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
 
       - name: Set up uv and Python
-        uses: astral-sh/setup-uv@v5
+        uses: astral-sh/setup-uv@v7
         with:
           python-version: ${{ env.PYTHON_VERSION }}
           enable-cache: true
@@ -89,43 +88,22 @@ jobs:
           uv run alembic downgrade base
           uv run alembic upgrade head
 
-      - name: Run full pytest suite against live Postgres and Redis
+      - name: Run every test against real Postgres and Redis, with coverage
         run: uv run pytest -v --cov --cov-report=term --cov-fail-under=90
 
   e2e:
-    name: End-to-end simulation
+    name: End-to-end on the production stack
     runs-on: ubuntu-latest
     timeout-minutes: 10
-    needs: [unit, integration]
-    services:
-      postgres:
-        image: postgres:16-alpine
-        env:
-          POSTGRES_USER: tomato
-          POSTGRES_PASSWORD: tomato_ci_password
-          POSTGRES_DB: tomato
-        ports:
-          - 5432:5432
-        options: >-
-          --health-cmd "pg_isready -U tomato -d tomato"
-          --health-interval 5s
-          --health-timeout 3s
-          --health-retries 10
-      redis:
-        image: redis:7-alpine
-        ports:
-          - 6379:6379
-        options: >-
-          --health-cmd "redis-cli ping"
-          --health-interval 5s
-          --health-timeout 3s
-          --health-retries 10
+    env:
+      BASE_URL: http://localhost
+      COMPOSE_FILE: docker-compose.prod.yml
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
 
       - name: Set up uv and Python
-        uses: astral-sh/setup-uv@v5
+        uses: astral-sh/setup-uv@v7
         with:
           python-version: ${{ env.PYTHON_VERSION }}
           enable-cache: true
@@ -133,62 +111,29 @@ jobs:
       - name: Install locked dependencies
         run: uv sync --locked
 
-      - name: Apply database migrations
-        run: uv run alembic upgrade head
-
-      - name: Start API and run end-to-end simulator
-        env:
-          ENABLE_EVAL_HOOKS: "true"
-          PAYMENT_WEBHOOK_SECRET: whsec_ci_e2e_test
-          ENABLE_DISPATCH_WORKER: "true"
+      - name: Start the production stack
         run: |
-          set -euo pipefail
-          uv run uvicorn app.main:app --host 127.0.0.1 --port 8000 > uvicorn.log 2>&1 &
-          SERVER_PID=$!
-          cleanup() {
-            STATUS=$?
-            if [ "$STATUS" -ne 0 ]; then
-              echo "=== uvicorn.log ==="
-              cat uvicorn.log || true
-            fi
-            kill "$SERVER_PID" 2>/dev/null || true
-            wait "$SERVER_PID" 2>/dev/null || true
-          }
-          trap cleanup EXIT
+          # A strict umask on the server once made the code unreadable to the app user.
+          chmod -R go= app alembic scripts
+          cat > .env <<EOF
+          SITE_ADDRESS=$BASE_URL
+          POSTGRES_PASSWORD=$(openssl rand -hex 24)
+          JWT_SECRET=$(openssl rand -hex 32)
+          PAYMENT_WEBHOOK_SECRET=whsec_ci_e2e_test
+          ENABLE_EVAL_HOOKS=true
+          EOF
+          docker compose up -d --build --wait --wait-timeout 180
+          docker compose exec -T api python -m scripts.seed_demo
+          curl -fsS --retry 10 --retry-delay 1 --retry-all-errors "$BASE_URL/health"
 
-          for i in $(seq 1 30); do
-            if curl -fsS http://127.0.0.1:8000/health > /dev/null; then
-              break
-            fi
-            sleep 1
-          done
+      - name: "Load: 100 riders, 300 orders, no double assignment"
+        run: |
+          uv run python scripts/simulate.py --base-url "$BASE_URL" --riders 100 --orders 300 \
+            --spread-seconds 60 --timeout-seconds 150 --webhook-secret whsec_ci_e2e_test
 
-          curl -fsS http://127.0.0.1:8000/health
-          curl -fsS http://127.0.0.1:8000/docs > /dev/null
-          curl -fsS http://127.0.0.1:8000/openapi.json > /dev/null
+      - name: "Contract: every requirement and bonus feature over HTTP"
+        run: uv run python scripts/check_live.py --base-url "$BASE_URL" --webhook-secret whsec_ci_e2e_test
 
-          uv run python scripts/simulate.py \
-            --base-url http://127.0.0.1:8000 \
-            --riders 25 \
-            --restaurants 5 \
-            --customers 15 \
-            --orders 50 \
-            --spread-seconds 5 \
-            --timeout-seconds 60 \
-            --webhook-secret whsec_ci_e2e_test
-
-          uv run python -m scripts.seed_demo
-          uv run python scripts/check_live.py \
-            --base-url http://127.0.0.1:8000 \
-            --webhook-secret whsec_ci_e2e_test
-
-  image:
-    name: Production image builds
-    runs-on: ubuntu-latest
-    timeout-minutes: 10
-    steps:
-      - name: Checkout repository
-        uses: actions/checkout@v4
-
-      - name: Build
-        run: docker build .
+      - name: Show container logs
+        if: failure()
+        run: docker compose ps -a && docker compose logs --tail 200
