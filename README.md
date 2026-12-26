@@ -160,7 +160,7 @@ stateDiagram-v2
 ### Dispatch Flow
 
 ```mermaid
-flowchart TD
+flowchart LR
     A["Order READY + job saved together"] --> B["Worker claims the job"]
     B --> C{"Free rider online in range?"}
     C -->|No| D["Wait and retry"] --> B
@@ -213,10 +213,10 @@ After 10 minutes without a rider, dispatch gives up and an admin can requeue the
 ### Dispatch Without Double Assignment
 - Workers claim jobs with `FOR UPDATE SKIP LOCKED`, so two workers never take the same one.
 - A slot is reserved when the offer is made, not when it is accepted, so capacity cannot be oversold.
-- Three rules in the database back up the code:
+- Two rules in the database back up the code:
   - A partial unique index allows only one `PENDING` offer per order.
   - `CHECK (active_load >= 0 AND active_load <= capacity)` on every rider.
-  - Every endpoint and worker takes locks in one order: `dispatch_jobs -> orders -> actors -> dispatch_offers`.
+- Every endpoint and worker takes locks in the same order, which avoids deadlocks: `dispatch_jobs -> orders -> actors -> dispatch_offers`.
 - **Accepting too late:** at second 31 the offer is marked `EXPIRED`, the slot is released, the job goes back in the queue, and the rider gets `409 OFFER_EXPIRED`. An accept that ties with the expiry sweep waits for the same lock and gets `409 OFFER_NOT_ACTIVE`.
 
 ### Live Tracking and ETA
