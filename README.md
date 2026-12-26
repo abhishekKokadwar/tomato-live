@@ -338,7 +338,9 @@ Errors:                  0
 Result:                  PASS
 ```
 
-On the live server, orders in the same test waited 0.21s on average for an offer (p95 0.38s).
+At the pace in the brief, 100 riders and 300 orders in 2 minutes, the [live site passed on 26 December](https://github.com/abhishekKokadwar/tomato-live/actions/runs/51965243586), driven from GitHub's servers: 300 delivered, 0 double assignments, 0 errors, 1.78s average from `READY` to accept.
+
+On the live server, orders in the faster test above waited 0.21s on average for an offer (p95 0.38s).
 
 Of the 2.53s above, orders wait 0.91s on average for an offer (p95 2.40s); the rest is simulated riders polling. Running the API directly on Windows against Docker Desktop is far slower and can drop connections, because of Docker Desktop's port forwarding. Use the containers for load tests.
 
