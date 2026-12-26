@@ -317,7 +317,7 @@ Each layer catches a different kind of regression, and CI runs all of them on ev
 | End-to-end | The production stack from `docker-compose.prod.yml`: 100 riders and 300 orders, then the whole contract over HTTP | `scripts/simulate.py`, `scripts/check_live.py` |
 | Live | The deployed site: [load test](.github/workflows/live-load.yml) by hand, [uptime check](.github/workflows/uptime.yml) on a schedule | `gh workflow run "Live load test"` |
 
-CI fails below 90% coverage (now 92%)
+CI fails below 90% coverage (now 94%)
 
 ### Running the load simulator (G2)
 
