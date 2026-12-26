@@ -1,16 +1,33 @@
-# Tomato Live
+# Tomato Live: Order Dispatch and Live Tracking
+
+**A backend that gives every ready order to exactly one rider, and lets the customer watch it arrive.**
 
 [![CI](https://github.com/abhishekKokadwar/tomato-live/actions/workflows/ci.yml/badge.svg)](https://github.com/abhishekKokadwar/tomato-live/actions/workflows/ci.yml)
 
-> **50,000 orders a day in one city.**
-> **Food turns `READY`. Two workers race for the same rider.**
-> **A customer taps "Place Order" twice on flaky 4G. A payment webhook replays ten seconds later.**
+**Live application:** [15-252-52-209.sslip.io](https://15-252-52-209.sslip.io) (opens the interactive API docs) · **Design document:** [ARCHITECTURE.md](ARCHITECTURE.md)
 
-Tomato Live is a FastAPI, PostgreSQL, and Redis backend for order dispatch and live delivery tracking. No order goes to two riders, no rider exceeds capacity, forged or replayed payment webhooks are rejected, and customers watch rider movement and ETA live over Server-Sent Events (SSE).
+**Contents:** [Features](#feature-status) · [Results](#results) · [Screenshots](#screenshots) · [Try it live](#try-it-live) · [Test logins](#test-logins) · [Architecture](#system-architecture) · [How it works](#how-it-works) · [API](#api-reference) · [Setup](#installation-and-setup) · [Deployment](#deployment) · [Testing](#testing) · [Limitations](#limitations-and-honest-caveats) · [AI usage log](#ai-usage-log)
 
-**Live:** https://15-252-52-209.sslip.io (opens the interactive API docs)
+## Problem Statement
 
-## Feature status
+Tomato handles 50,000 orders a day in one city. When food is ready, the nearest free rider must be assigned within seconds. No order may go to two riders, no rider may carry more than they can, and customers must see the rider move live with an ETA.
+
+Each of these has an obvious shortcut that breaks under real traffic:
+
+| Shortcut | What goes wrong | What Tomato Live does |
+| --- | --- | --- |
+| Mark the order `READY`, then push a job to Redis | A crash in between strands the order forever | Writes the job in the same PostgreSQL transaction |
+| Check for an `Idempotency-Key`, then insert | Two retries in the same millisecond create two orders | Lets a unique constraint decide |
+| Guard riders with an in-process lock | Fails as soon as a second process runs | Uses row locks and a partial unique index |
+| Save every GPS ping to PostgreSQL | Constant disk writes for data that is stale in 5 seconds | Keeps only the latest position, in Redis |
+| Put one expiry on the whole Redis GEO key | Every rider goes offline at once | Tracks when each rider was last seen |
+| Read the order, then subscribe to updates | Updates that land in the gap are lost | Subscribes first, then reads |
+
+## Solution Overview
+
+Tomato Live is one FastAPI service with a background dispatch worker. **PostgreSQL** holds everything that must never be wrong: orders, payments, the dispatch queue and rider assignments. **Redis** holds what changes quickly and can be rebuilt: rider positions, live events and rate limits. Customers follow their order over Server-Sent Events (SSE), and an AI support endpoint answers questions using only real order data.
+
+## Feature Status
 
 | Requirement | Status | Where |
 | --- | --- | --- |
@@ -23,9 +40,49 @@ Tomato Live is a FastAPI, PostgreSQL, and Redis backend for order dispatch and l
 | M7 Grounded support answers, delay reasons | Done (an LLM calls the tools and answers when `OPENROUTER_API_KEY` is set) | `app/services/support.py` |
 | G1 Dispatch race tests | Done | `tests/test_m5_dispatch.py`, `tests/test_m8_hardening.py` |
 | G2 Simulator | Done | `scripts/simulate.py` |
-| Bonus: batching, surge-aware dispatch, rate limiting | Done | see [Bonus features](#8-bonus-features) |
+| Bonus: batching, surge-aware dispatch, rate limiting | Done | see [Bonus features](#bonus-features) |
 
-## Try it live
+## Results
+
+| Check | Result |
+| --- | --- |
+| **Evaluation load on the live site**: 100 riders, 300 orders in 2 minutes ([run](https://github.com/abhishekKokadwar/tomato-live/actions/runs/51965243586)) | 300 delivered, **0 double assignments**, 0 riders over capacity, 0 errors |
+| Time from `READY` to a rider accepting, same run | 1.78s average, 3.89s worst |
+| Automated tests | 124 passing, 94% coverage |
+| GPS pings through one API container on a laptop | About 700 per second, or 3,400 riders pinging every 5 seconds |
+
+How these were measured is under [Testing](#testing).
+
+## Screenshots
+
+**Interactive API docs on the live site**
+
+<img src="docs/screenshots/api-docs.png" width="850" alt="Tomato Live API docs, with the order flow explained and the auth, eval and restaurant endpoints listed">
+
+**AI support answering "Where is my order?" from real order data**
+
+The status and the 7 minutes both come from the tool results shown below the answer.
+
+<img src="docs/screenshots/support-answer.png" width="850" alt="Support response: status PICKED_UP, arriving in about 7 minutes, with the get_order_status and get_dispatch_history tool results">
+
+**Every push runs unit, integration and end-to-end tests**
+
+<img src="docs/screenshots/ci-run.png" width="850" alt="GitHub Actions run with lint and unit tests, integration tests and migrations, and end-to-end on the production stack all passing">
+
+**Live tracking stream**
+
+Events from the same order on the live site, shortened. The ETA drops as the rider moves:
+
+```text
+event: status    {"status": "READY",     "eta_seconds": 793, "remaining_km": 4.05, "eta_target": "pickup_then_dropoff"}
+event: status    {"status": "PICKED_UP", "eta_seconds": 673, "remaining_km": 4.05, "eta_target": "dropoff"}
+event: location  {"status": "PICKED_UP", "eta_seconds": 577, "remaining_km": 3.48, "eta_target": "dropoff"}
+event: location  {"status": "PICKED_UP", "eta_seconds": 513, "remaining_km": 3.09, "eta_target": "dropoff"}
+event: location  {"status": "PICKED_UP", "eta_seconds": 449, "remaining_km": 2.7,  "eta_target": "dropoff"}
+event: status    {"status": "DELIVERED", "eta_seconds": null}
+```
+
+## Try It Live
 
 **In a browser**, at [the live API docs](https://15-252-52-209.sslip.io/docs):
 
@@ -46,7 +103,7 @@ Tomato Live is a FastAPI, PostgreSQL, and Redis backend for order dispatch and l
 uv run python scripts/check_live.py --base-url https://15-252-52-209.sslip.io --webhook-secret whsec_aiopen_r2_test
 ```
 
-## Test logins
+## Test Logins
 
 `POST /api/auth/login` with password `tomato-demo-2026`:
 
@@ -59,24 +116,7 @@ uv run python scripts/check_live.py --base-url https://15-252-52-209.sslip.io --
 
 These are public on purpose, for a demo deployment with no real data. `python -m scripts.seed_demo` creates them. In `/docs`, paste the returned `token` into **Authorize**.
 
----
-
-## Why this is hard
-
-At first glance, food dispatch sounds like five CRUD routes. Under real concurrency, each naive shortcut breaks:
-
-- Marking `READY` and pushing a job to Redis as two separate calls leaves an order stranded forever if the API crashes in between (**dual-write bug**).
-- Checking `SELECT` before `INSERT` for an `Idempotency-Key` still creates duplicate orders when two retries arrive in the same millisecond.
-- Protecting rider assignment with a Python `asyncio.Lock` breaks as soon as you run two worker processes or restart.
-- Writing every 5-second rider GPS ping to PostgreSQL drives constant disk, WAL, and MVCC churn.
-- Expiring a Redis GEO key with `EXPIRE riders:geo 60` drops all riders at once instead of only silent ones.
-- Reading a snapshot *before* subscribing to Redis Pub/Sub drops live tracking updates that land in the gap.
-
-Tomato Live handles each of these directly in PostgreSQL, Redis, and FastAPI.
-
----
-
-## Architecture
+## System Architecture
 
 ```mermaid
 flowchart LR
@@ -100,12 +140,47 @@ flowchart LR
 | **Redis 7** (`app/services/location_store.py`, `app/services/tracking.py`) | In-memory `riders:geo` and `riders:last_seen` for 5s pings and 60s offline cutoff, active route cache (`order:{id}:route`, `rider:{id}:active_orders`), and Pub/Sub channels (`order:{id}:events`). |
 | **Dispatch Worker** (`app/workers/dispatch_worker.py`, `app/services/dispatch.py`) | Polls `dispatch_jobs` every `0.25s`, expires overdue 30-second offers, reserves rider capacity atomically, and rotates to the next nearest eligible rider. Runs inside FastAPI `lifespan` or standalone. |
 
----
+### Order Lifecycle
 
-## Core Design Highlights
+```mermaid
+stateDiagram-v2
+    direction LR
+    [*] --> PLACED
+    PLACED --> ACCEPTED: restaurant, after payment
+    ACCEPTED --> READY: food is ready
+    READY --> PICKED_UP: assigned rider
+    PICKED_UP --> DELIVERED
+    PLACED --> CANCELLED
+    ACCEPTED --> CANCELLED
+    READY --> CANCELLED: restaurant or admin
+    DELIVERED --> [*]
+    CANCELLED --> [*]
+```
 
-### 1. Auth, roles, and one error contract
-One `actors` table covers `customer`, `restaurant`, `rider`, and `admin` using `VARCHAR + CHECK` constraints. Passwords use Argon2id (`pwdlib[argon2]`), public signup blocks `admin`, login returns the same `401` message for unknown emails and wrong passwords, and tokens are HS256 JWTs carrying only `sub`, `role`, `iat`, and `exp`. Every error returns:
+### Dispatch Flow
+
+```mermaid
+flowchart TD
+    A["Order READY + job saved together"] --> B["Worker claims the job"]
+    B --> C{"Free rider online in range?"}
+    C -->|No| D["Wait and retry"] --> B
+    C -->|Yes| E["Reserve a slot, send a 30s offer"]
+    E --> F{"Accepted in time?"}
+    F -->|Yes| G["Rider assigned"]
+    F -->|No| H["Release the slot"] --> B
+```
+
+After 10 minutes without a rider, dispatch gives up and an admin can requeue the order.
+
+## How It Works
+
+[ARCHITECTURE.md](ARCHITECTURE.md) has the data model, the alternatives considered and the failure cases for each part.
+
+### Auth, Roles and Errors
+- One `actors` table covers `customer`, `restaurant`, `rider` and `admin`. Public signup cannot create an admin.
+- Passwords use Argon2id. Login returns the same `401` for an unknown email and a wrong password.
+- Tokens are HS256 JWTs carrying only `sub`, `role`, `iat` and `exp`.
+- Every error has the same shape:
 
 ```json
 {
@@ -117,27 +192,41 @@ One `actors` table covers `customer`, `restaurant`, `rider`, and `admin` using `
 }
 ```
 
-### 2. Order state machine and idempotency
-Orders follow `PLACED -> ACCEPTED -> READY -> PICKED_UP -> DELIVERED`, with `CANCELLED` allowed before `PICKED_UP` (customers cannot self-cancel once `READY`; restaurants and admins still can). Prices come from the restaurant's menu, never from the customer: a stale or tampered `unit_price` gets `409 PRICE_MISMATCH`. Totals are computed server-side using Python `Decimal` and stored as `NUMERIC(10, 2)`. `UNIQUE (customer_id, idempotency_key)` plus a SHA-256 `request_hash` ensures concurrent retries return the original order (`200`) instead of creating duplicates, while reusing a key with a changed cart returns `409`. Status updates serialize under `SELECT ... FOR UPDATE`.
+### Orders and Idempotency
+- Only the moves in the diagram above are allowed. Customers cannot cancel once the order is `READY`; restaurants and admins still can.
+- Prices come from the restaurant's menu, never from the customer. A stale or tampered `unit_price` gets `409 PRICE_MISMATCH`.
+- Totals use Python `Decimal` and are stored as `NUMERIC(10, 2)`.
+- `UNIQUE (customer_id, idempotency_key)` plus a hash of the request means a retry returns the original order (`200`), and reusing a key with a different cart returns `409`.
+- Status updates lock the order row with `SELECT ... FOR UPDATE`, so they happen one at a time.
 
-### 3. Payment webhook verification and deduplication
-`POST /api/payments/webhook` reads exact raw request bytes (`await request.body()`) before JSON parsing, verifies `X-Signature: t=<unix>,v1=<hex HMAC-SHA256(secret, "<t>.<raw body>")>` with `hmac.compare_digest()`, rejects timestamps outside a 300-second replay window, and fails closed (`500`) if `PAYMENT_WEBHOOK_SECRET` is empty. Inside the order row lock, `payment_events.event_id` (primary key) guarantees each event runs once; valid duplicates return `200 {"status": "duplicate"}` so providers stop retrying. Mismatched amounts return `400`, late `payment.failed` events never downgrade `SUCCEEDED`, and restaurants can only `ACCEPT` after payment succeeds.
+### Payment Webhook
+- The signature is checked against the exact raw bytes, before any JSON parsing, using `hmac.compare_digest()`.
+- Timestamps more than 300 seconds off are rejected, and a missing secret fails closed (`500`).
+- `payment_events.event_id` is a primary key, so each event runs once. A repeat returns `200 {"status": "duplicate"}` so the provider stops retrying.
+- A wrong amount returns `400`, and a late `payment.failed` never undoes a success.
 
-### 4. Rider locations and 60-second offline cutoff
-`POST /api/riders/:id/location` writes only to Redis in a single `MULTI/EXEC` pipeline: `GEOADD riders:geo lng lat rider_id` and `ZADD riders:last_seen now rider_id`. Because Redis GEO has no per-member TTL, `riders:last_seen` tracks freshness per rider. Nearest-rider queries first remove riders silent longer than 60 seconds from both keys in one atomic script, run `GEOSEARCH ... ASC WITHDIST`, and double-check timestamps in one `ZMSCORE` call.
+### Rider Locations
+- Each ping updates two Redis keys in one step: the position (`riders:geo`) and the time last seen (`riders:last_seen`). PostgreSQL is not touched.
+- Redis GEO cannot expire one member, so the second key decides who is online. Riders silent for more than 60 seconds are removed by one atomic script before each search.
+- The nearest riders come from `GEOSEARCH`, sorted by distance.
 
-### 5. Durable dispatch queue and concurrency safety
-Marking an order `READY` inserts a `dispatch_jobs` row in the **same PostgreSQL transaction**, eliminating the dual-write gap. Workers claim jobs FIFO with `FOR UPDATE SKIP LOCKED`, reserve rider capacity (`active_load += 1`) when creating a 30-second `PENDING` offer, and rotate to the next nearest online rider on expiry. Three database invariants back up the logic:
-- Partial unique index `uq_dispatch_offers_one_pending_per_order` on `dispatch_offers(order_id) WHERE status = 'PENDING'`.
-- `CHECK (active_load >= 0 AND active_load <= capacity)` on `actors`.
-- One global lock order across every endpoint and worker: `dispatch_jobs -> orders -> actors -> dispatch_offers`.
+### Dispatch Without Double Assignment
+- Workers claim jobs with `FOR UPDATE SKIP LOCKED`, so two workers never take the same one.
+- A slot is reserved when the offer is made, not when it is accepted, so capacity cannot be oversold.
+- Three rules in the database back up the code:
+  - A partial unique index allows only one `PENDING` offer per order.
+  - `CHECK (active_load >= 0 AND active_load <= capacity)` on every rider.
+  - Every endpoint and worker takes locks in one order: `dispatch_jobs -> orders -> actors -> dispatch_offers`.
+- **Accepting too late:** at second 31 the offer is marked `EXPIRED`, the slot is released, the job goes back in the queue, and the rider gets `409 OFFER_EXPIRED`. An accept that ties with the expiry sweep waits for the same lock and gets `409 OFFER_NOT_ACTIVE`.
 
-An accept that ties with the expiry sweep waits for the same lock and gets `409 OFFER_NOT_ACTIVE`. Accepting at second 31 marks the offer `EXPIRED`, releases the reserved slot immediately, re-queues the job, and returns `409 OFFER_EXPIRED`. Cancelling a `READY` order or marking `DELIVERED` frees the rider slot in the same transaction.
+### Live Tracking and ETA
+- The stream subscribes to events **before** reading the order, so nothing is missed while connecting.
+- It closes its database connection before streaming, so open viewers hold no PostgreSQL connections.
+- One ping from a rider with two orders updates both customers, each with their own ETA.
+- The ETA counts every stop still ahead, adds 2 minutes per earlier stop, and allows for usual traffic at that hour. `stops_before_yours` and `traffic_factor` show the reasoning.
+- The ETA is `null` once a rider has been silent for 60 seconds. The stream closes on `DELIVERED` or `CANCELLED`.
 
-### 6. Live tracking (SSE) and ETA
-`GET /api/orders/:id/track` verifies ownership, **subscribes to Redis Pub/Sub before building the snapshot** (preventing missed events mid-setup), refreshes the Redis route cache, and calls `await db.close()` before streaming so open viewers hold zero PostgreSQL connections. A rider with `capacity = 2` fans out one 5-second ping to every order in `rider:{id}:active_orders`, each with its own ETA. The ETA follows the rider through every stop still ahead, adds 2 minutes per earlier stop, and allows for the usual traffic at that hour (`stops_before_yours` and `traffic_factor` show the reasoning). It is `null` once a rider has been silent for 60 seconds. Streams send `: keepalive` comments every 15s and close cleanly on `DELIVERED` or `CANCELLED`.
-
-### 7. Grounded AI support and ops delay classification
+### Grounded AI Support
 `POST /api/support/ask` answers "where is my order?" and "why is it late?" from four tools: `get_order_status`, `get_dispatch_history`, `get_rider_eta`, and `classify_delay_reason`.
 
 - **The model calls the tools.** With `OPENROUTER_API_KEY` set, the model (Nemotron 3.5 Super on OpenRouter's free tier, with two Gemma models as backups) gets the question and the tool list, chooses what to look up, and writes the reply. `llm_tools_used` shows what it called.
@@ -148,14 +237,25 @@ An accept that ties with the expiry sweep waits for the same lock and gets `409 
 
 For ops, `GET /api/support/ops/delays` labels every active order (`PAYMENT_PENDING`, `KITCHEN_PREP_DELAY`, `OFFER_TIMED_OUT`, `NO_RIDER_AVAILABLE`, `RIDER_SIGNAL_LOST`, and more) with its slowest stage, and `GET /api/support/ops/metrics` shows whether dispatch is keeping up.
 
-### 8. Bonus features
+### Bonus Features
 - **Batching:** a rider already heading to the same restaurant, whose other dropoff is within 2 km, is preferred over a slightly closer rider. The accept response shows `"assignment_reason": "BATCHED"`.
 - **Surge-aware assignment:** when nobody within 5 km is free and 3 or more orders are waiting at that restaurant, the search radius doubles (`"SURGE"`).
 - **Rate limiting:** Redis counters shared by all processes. Login and signup are limited per IP (30/min); orders, location pings, and support questions per account. Excess calls get `429 RATE_LIMITED` with `Retry-After`.
 
----
+## Tech Stack
+
+![Python](https://img.shields.io/badge/Python-3776AB?style=for-the-badge&logo=python&logoColor=white)
+![FastAPI](https://img.shields.io/badge/FastAPI-009688?style=for-the-badge&logo=fastapi&logoColor=white)
+![PostgreSQL](https://img.shields.io/badge/PostgreSQL-4169E1?style=for-the-badge&logo=postgresql&logoColor=white)
+![Redis](https://img.shields.io/badge/Redis-FF4438?style=for-the-badge&logo=redis&logoColor=white)
+![Docker](https://img.shields.io/badge/Docker-2496ED?style=for-the-badge&logo=docker&logoColor=white)
+![Caddy](https://img.shields.io/badge/Caddy-1F88C0?style=for-the-badge&logo=caddy&logoColor=white)
+![GitHub Actions](https://img.shields.io/badge/GitHub%20Actions-2088FF?style=for-the-badge&logo=githubactions&logoColor=white)
+![AWS EC2](https://img.shields.io/badge/AWS%20EC2-FF9900?style=for-the-badge)
 
 ## API Reference
+
+Interactive version: [15-252-52-209.sslip.io/docs](https://15-252-52-209.sslip.io/docs)
 
 | Method | Path | Auth | Purpose |
 | --- | --- | --- | --- |
@@ -179,8 +279,6 @@ For ops, `GET /api/support/ops/delays` labels every active order (`PAYMENT_PENDI
 | `GET` | `/api/support/ops/metrics` | `admin` | Queue depth, wait for a first offer, offer outcomes, riders online |
 | `POST` | `/api/support/ops/orders/:id/redispatch` | `admin` | Requeues an order whose dispatch gave up after 10 minutes |
 
----
-
 ## Project Layout
 
 ```text
@@ -195,14 +293,13 @@ app/
 └── workers/               # Standalone or in-process dispatch worker loop
 alembic/versions/          # Migrations 0001 through 0006
 tests/                     # Unit and live Docker integration tests (124 total)
+docs/screenshots/          # Images used in this README
 scripts/                   # Load simulator, live contract check, demo logins
 Dockerfile, docker-compose.prod.yml   # Production stack
 ARCHITECTURE.md            # Diagram, data model, trade-offs, failure cases
 ```
 
----
-
-## Setup and Local Run
+## Installation and Setup
 
 ### Prerequisites
 - Python 3.11+ and [`uv`](https://docs.astral.sh/uv/)
@@ -233,13 +330,11 @@ uv run uvicorn app.main:app --reload
 
 Open `http://localhost:8000/health` and `http://localhost:8000/docs`.
 
-### Running the dispatch worker separately (optional)
+### 4. Running the dispatch worker separately (optional)
 By default `ENABLE_DISPATCH_WORKER=true` runs the loop inside FastAPI `lifespan`. To scale workers independently, set `ENABLE_DISPATCH_WORKER=false` on the API and run:
 ```powershell
 uv run python -m app.workers.dispatch_worker
 ```
-
----
 
 ## Deployment
 
@@ -278,21 +373,24 @@ Verify a deployment from anywhere (about 40 seconds, covers the contract and eve
 uv run python scripts/check_live.py --base-url https://your-domain.example.com --webhook-secret <webhook secret>
 ```
 
----
-
-## Tests
+## Testing
 
 ```powershell
 uv run pytest -v
 ```
 
-Latest verified run against Docker PostgreSQL 16 (`localhost:5433`) and Redis 7 (`localhost:6379`) with migrations `0001` through `0006`:
+124 tests, 94% coverage. CI fails below 90%. Each layer catches a different kind of regression, and CI runs the first three on every push and pull request:
 
-```text
-124 passed
-```
+| Layer | What it runs against | Command |
+| --- | --- | --- |
+| Lint and unit | Nothing: no database, no network | `uv run ruff check .` and `uv run pytest -m unit` |
+| Integration | Real PostgreSQL and Redis, with migrations up, down, and up again | `uv run pytest -m integration` |
+| End-to-end | The production stack from `docker-compose.prod.yml`: 100 riders and 300 orders, then the whole contract over HTTP | `scripts/simulate.py`, `scripts/check_live.py` |
+| Live | The deployed site: [load test](.github/workflows/live-load.yml) by hand, [uptime check](.github/workflows/uptime.yml) on a schedule | `gh workflow run "Live load test"` |
 
-Coverage includes:
+<details>
+<summary><b>What the tests cover</b></summary>
+
 - Health degradation (`200` and `503`)
 - Auth, roles, `401` vs `403`, uniform errors, concurrent duplicate signup, Postgres `CHECK` constraint, `eval/actors` gating
 - Order creation decimal accuracy (`0.10 + 0.20 == 0.30`), 5-way concurrent `Idempotency-Key` race, concurrent `CANCELLED` vs `PICKED_UP` row-lock race, IDOR checks
@@ -305,21 +403,11 @@ Coverage includes:
 - Ignored offer moving on after 30 seconds with four sweeps racing; dispatch worker surviving an error
 - AI support: tool calling, rejection of invented statuses and numbers, cross-customer `403`, cause of lateness, ops endpoints
 - Request IDs and JSON logs, including for a crash
-
 - The brief's contract: required endpoints, order fields, and tool names, plus all 36 status moves, legal and illegal
 
-Each layer catches a different kind of regression, and CI runs all of them on every push and pull request:
+</details>
 
-| Layer | What it runs against | Command |
-| --- | --- | --- |
-| Lint and unit | Nothing: no database, no network | `uv run ruff check .` and `uv run pytest -m unit` |
-| Integration | Real PostgreSQL and Redis, with migrations up, down, and up again | `uv run pytest -m integration` |
-| End-to-end | The production stack from `docker-compose.prod.yml`: 100 riders and 300 orders, then the whole contract over HTTP | `scripts/simulate.py`, `scripts/check_live.py` |
-| Live | The deployed site: [load test](.github/workflows/live-load.yml) by hand, [uptime check](.github/workflows/uptime.yml) on a schedule | `gh workflow run "Live load test"` |
-
-CI fails below 90% coverage (now 94%)
-
-### Running the load simulator (G2)
+### Load Simulator
 
 ```powershell
 # With API running with ENABLE_EVAL_HOOKS=true and PAYMENT_WEBHOOK_SECRET set:
@@ -344,15 +432,13 @@ On the live server, orders in the faster test above waited 0.21s on average for 
 
 Of the 2.53s above, orders wait 0.91s on average for an offer (p95 2.40s); the rest is simulated riders polling. Running the API directly on Windows against Docker Desktop is far slower and can drop connections, because of Docker Desktop's port forwarding. Use the containers for load tests.
 
-### Measuring GPS ping throughput
+### GPS Ping Throughput
 
 ```powershell
 uv run python scripts/bench_locations.py --base-url http://127.0.0.1:8000
 ```
 
 One API container with two processes on a laptop, sharing it with the benchmark, took about 700 authenticated pings per second, or 3,400 riders pinging every 5 seconds. A single ping took 2 ms. Redis alone took about 172,000 `GEOADD` writes per second, so the API is the limit, and adding API processes raises it.
-
----
 
 ## Limitations and Honest Caveats
 
@@ -364,11 +450,10 @@ One API container with two processes on a laptop, sharing it with the benchmark,
 - **LLM guard is pattern-based:** a wrong number written in words ("ten minutes") would not be caught.
 - **No tracing or metrics history:** logs carry request IDs and `/ops/metrics` shows the present, but nothing stores or graphs them over time.
 
----
-
-## AI usage log
+## AI Usage Log
 
 | Date | Tool | Used for | How it was checked |
 | --- | --- | --- | --- |
 | 22 Dec 2026 | Antigravity and Claude Code | Development and debugging of the first version | 35 tests, the load simulator, and GitHub Actions |
-| 25 Dec 2026 | Claude Code (Claude Opus 5.6) | Reviewed the code against the brief. Wrote the batching, surge, rate limiting, and menu features, the dispatch concurrency change, the edge-case fixes, their tests, `scripts/check_live.py`, the container setup, and these docs. A second review found and fixed the accept/expiry race and the offline prune race, and rebuilt the ETA. Later added LLM tool calling with a stricter guard, ops metrics, request logs, backups, and the uptime check, and compared free models with real calls. Added the contract tests and the production-stack CI job | 124 tests; the new tests were confirmed to fail with the fixes removed; load simulator before and after; full contract check on the live deployment |
+| 25 Dec 2026 | Claude Code (Claude Opus 5.6) | Reviewed the code against the brief. Wrote the batching, surge, rate limiting, and menu features, the dispatch concurrency change, the edge-case fixes, their tests, `scripts/check_live.py`, the container setup, and these docs. A second review found and fixed the accept/expiry race and the offline prune race, and rebuilt the ETA. Later added LLM tool calling with a stricter guard, ops metrics, request logs, backups, and the uptime check, and compared free models with real calls. | The full test suite; the new tests were confirmed to fail with the fixes removed; load simulator before and after; full contract check on the live deployment |
+| 26 Dec 2026 | Claude Code (Claude Opus 5.6) | Contract tests, the production-stack CI job, the live load test, and a clearer README with screenshots | 124 tests in CI; 300 of 300 orders delivered on the live site; screenshots taken from the live site and GitHub Actions |
